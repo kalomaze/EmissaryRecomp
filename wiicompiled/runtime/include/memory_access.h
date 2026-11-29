@@ -36,7 +36,7 @@ namespace MemoryInline {
 // MKW_LEAN_MEMORY=1: every guest access is `base + (addr & 0x3FFFFFFF)` into one 1 GiB host window, with no page
 // table and no fault handler (so it works on Horizon too). The mask folds the physical, cached (0x8/0x9) and
 // uncached (0xC/0xD) views onto one copy: MEM1 at +0, the MMIO window at +0x0C000000, MEM2 at +0x10000000, the
-// locked cache at +0x20000000. Loads are and+load+swap. Stores test one byte per 64 KiB (the store policy at
+// locked cache at +0x20000000. Loads are and+load+swap. Stores test one byte per 4 KiB page (the store policy at
 // kLeanPolicyOffset: MMIO, executable pages, everything outside the guest regions), take the checked Memory::Write*
 // path only where it is set, and mark rollback's dirty map (kLeanDirtyOffset, brawl_dirty_memory.h). On every OS
 // only the regions, those two tables and the MMIO window (reading zero) are backed (memory.cpp, BackLeanWindow).
@@ -49,14 +49,21 @@ namespace MemoryInline {
 #if MKW_LEAN_MEMORY
 inline constexpr uint32_t kLeanMask = 0x3FFFFFFFu;
 inline constexpr uint64_t kLeanWindowSize = 1ull << 30;
-inline constexpr uint32_t kLeanPolicyShift = 16;
-// The store policy (one byte per 64 KiB, rebuilt by RefreshFastPathTables) and rollback's dirty marks (one byte per
+// The store policy's granularity: one byte per 4 KiB page, the granularity at which code pages are guarded
+// (RecompMod::kExecutableWriteGuardPageShift), so only a store near guarded code leaves the inline path.
+inline constexpr uint32_t kLeanPolicyShift = 12;
+// The window's backing granularity (memory.cpp, BackLeanWindow; the aliased view's views): 64 KiB.
+inline constexpr uint32_t kLeanChunkShift = 16;
+// The store policy (one byte per 4 KiB, rebuilt by RefreshFastPathTables) and rollback's dirty marks (one byte per
 // 64 bytes, brawl_dirty_memory.h) live inside the window, past every guest region (MEM2 ends at 0x15000000, the
 // locked cache is 16 KiB at 0x20000000). A store then needs one base register for its policy test, its mark and
 // itself; as separate globals each cost a reload per access (a guest store may alias any global). Their own
-// 64 KiB chunks are policy-flagged, so a stray guest store there takes the checked path instead.
+// pages are policy-flagged, so a stray guest store there takes the checked path instead.
+// A policy byte is set where a store whose FIRST byte lies in the page must take the checked path: the page itself
+// needs it (outside the regions, MMIO, guarded code), or the next page holds guarded code (a store of up to 8 bytes
+// starting in this page may end there; LeanTryStore tests only its first byte). RefreshLeanStorePolicy.
 inline constexpr uint32_t kLeanDirtyOffset = 0x3E000000u;   // kLeanWindowSize / 64 + 1 bytes
-inline constexpr uint32_t kLeanPolicyOffset = 0x3F800000u;  // kLeanWindowSize >> kLeanPolicyShift bytes
+inline constexpr uint32_t kLeanPolicyOffset = 0x3F800000u;  // kLeanWindowSize >> kLeanPolicyShift bytes (256 KiB)
 // The window's host base, set once by Memory::Init (SetLeanBase) before any guest code runs and never changed after.
 // Every reader sees the object through a const declaration, so the compiler keeps it in a register across guest
 // stores (a guest store is a byte copy, which may alias any non-const global: as a plain global the base was loaded
@@ -88,9 +95,17 @@ MKW_MEMORY_FORCE_INLINE bool LeanTryStore(uint32_t address, T swapped) {
     std::memcpy(base + canonical, &swapped, sizeof(T));
     return true;
 }
-// Segment ranges (ResolveSegmentRange below): the range policy, one byte per 64 KiB chunk, set where the chunk or the
-// one after it needs the checked path (RefreshLeanStorePolicy), and the reserved, never backed guard after the window.
-inline constexpr uint32_t kLeanRangePolicyOffset = kLeanPolicyOffset + 0x8000u;  // same size as the store policy
+// Segment ranges (ResolveSegmentRange below): the range policy, one byte per 4 KiB page, set where the page or the next
+// one needs the checked path itself (outside the regions, MMIO, guarded code: RefreshLeanStorePolicy's `own`), and the
+// reserved, never backed guard after the window.
+inline constexpr uint32_t kLeanRangePolicyOffset =
+    kLeanPolicyOffset + static_cast<uint32_t>(kLeanWindowSize >> kLeanPolicyShift);  // same size as the store policy
+static_assert(kLeanRangePolicyOffset + (kLeanWindowSize >> kLeanPolicyShift) <= kLeanWindowSize - (1u << kLeanChunkShift),
+              "both policy tables lie below the window's top 64 KiB, which is never backed (lean_window.h)");
+// The longest segment range the translator lowers (GuestMemoryRangeLowering.MaxRangeLength, every access's bytes
+// included): a range starting in page p then ends in p or p + 1, which is what one range policy byte covers.
+inline constexpr uint32_t kLeanMaxSegmentRange = 4096;
+static_assert(kLeanMaxSegmentRange <= (1u << kLeanPolicyShift), "a segment range spans at most two policy pages");
 inline constexpr uint64_t kLeanGuardSize = 1ull << 16;
 #endif
 inline constexpr uint32_t kPageShift = 20;
@@ -725,13 +740,14 @@ MKW_MEMORY_FORCE_INLINE void WriteResolvedFloat64(uint8_t* r, uint32_t o, uint32
 //   unbacked on every OS: the per-access code faults in that same segment. The 64 KiB past the window are reserved and
 //   never backed (kLeanGuardSize, memory.cpp), so the range's access faults too instead of reaching other host memory.
 //   A run that does not fault reads the same bytes.
-// - a write range tests one byte of the range policy (set where the 64 KiB chunk or the next one needs the checked
-//   path, so it covers any range of at most 64 KiB) and marks the range's dirty blocks once; its stores are then plain
+// - a write range tests one byte of the range policy (set where the 4 KiB page or the next one needs the checked path
+//   itself, so it covers any range of at most 4 KiB, kLeanMaxSegmentRange: every byte of every store of the range lies
+//   in page p or p + 1, neither of which holds guarded code, MMIO or unmapped bytes) and marks the range's dirty blocks once; its stores are then plain
 //   byte-swapped stores. A null host sends every store of the range to WriteResolvedFallback (cold), which is what a
 //   lean store does in a flagged chunk and, for plain RAM, ends in the same dirty mark and bytes. The marks precede the
 //   stores with no snapshot point between (a call ends a segment); a block marked for a store that then lands in a
-//   checked chunk is only copied by the next snapshot, unchanged. A straddling write range touches chunk 0x3FFF, which
-//   is flagged: it never resolves.
+//   checked chunk is only copied by the next snapshot, unchanged. A straddling write range starts in the window's last
+//   page, which is flagged: it never resolves.
 // Other memory models: ResolveRangeHost and the resolved accessors above.
 // ---------------------------------------------------------------------------------------------------------------------
 #if MKW_LEAN_MEMORY

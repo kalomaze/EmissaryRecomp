@@ -236,7 +236,7 @@ inline bool Fits(uint32_t canonical, uint64_t size)
     return canonical + size <= MemoryInline::kLeanWindowSize;
 }
 
-// No 64 KiB chunk of the range sends a store to the checked path; the original's psq stores test the policy byte
+// No 4 KiB policy page of the range sends a store to the checked path; the original's psq stores test the policy byte
 // of each pair's first and last byte.
 inline bool PlainStores(uint32_t canonical, uint64_t size)
 {

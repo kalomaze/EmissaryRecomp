@@ -342,7 +342,7 @@ MKW_PPC_FORCE_INLINE const uint8_t* PpcTryGetPsqReadableHostInline(uint32_t addr
 MKW_PPC_FORCE_INLINE uint8_t* PpcTryGetPsqWritableHostInline(uint32_t addr)
 {
 #if MKW_LEAN_MEMORY
-    // One policy byte per 64 KiB: an 8-byte pair can only straddle two chunks.
+    // One policy byte per 4 KiB page: an 8-byte pair can only straddle two pages.
     if (MemoryInline::LeanStoreNeedsPolicy(addr) || MemoryInline::LeanStoreNeedsPolicy(addr + 7u)) [[unlikely]]
         return nullptr;
     return MemoryInline::LeanHost(addr);

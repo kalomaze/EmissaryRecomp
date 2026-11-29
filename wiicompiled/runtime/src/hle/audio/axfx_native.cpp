@@ -1422,14 +1422,15 @@ struct ProofStats {
 ProofStats g_proofStats;
 
 constexpr uint32_t kRings = 30;     // per channel: 3 early taps, the pre-delay, 3 combs, 2 allpasses, the last allpass
-constexpr uint32_t kMaxChunks = 8;  // store-policy chunks (64 KiB) under a configuration's written lines
+// store-policy page runs under a configuration's written lines, as (first, last) pairs (AddChunks)
+constexpr uint32_t kMaxChunks = 2 * 64;
 
 // A bus's buffer triple, proven: resolvable and writable as one range each, clear of the struct, the constants, every
 // line and each other.
 struct Triple {
     uint32_t in[3];
     Span span[3];
-    uint32_t chunks[6];
+    uint32_t chunks[6];  // (first, last) policy page runs: one per buffer
     uint32_t chunkCount;
 };
 
@@ -1466,19 +1467,27 @@ inline bool SameConfig(const uint8_t* a, const uint8_t* b) {
            SameBytes<kLastAllpassLength, kLastAllpassLength + 12>(a, b) && SameBytes<kBusIn, kBusOut + 4>(a, b);
 }
 
-// The store-policy chunks a written range lies in (false: too many).
+// The store-policy pages a written range lies in, as (first, last) runs, merged with a run they touch (false: too many).
 bool AddChunks(uint32_t* chunks, uint32_t& count, uint32_t max, const Span& span) {
 #if MKW_LEAN_MEMORY
     const uint32_t start = span.start & MemoryInline::kLeanMask;
-    const uint32_t first = start >> MemoryInline::kLeanPolicyShift;
-    const uint32_t last = (start + span.bytes - 1) >> MemoryInline::kLeanPolicyShift;
-    for (uint32_t chunk = first; chunk <= last; ++chunk) {
-        bool known = false;
-        for (uint32_t k = 0; k < count && !known; ++k) known = chunks[k] == chunk;
-        if (known) continue;
-        if (count == max) return false;
-        chunks[count++] = chunk;
+    uint32_t first = start >> MemoryInline::kLeanPolicyShift;
+    uint32_t last = (start + span.bytes - 1) >> MemoryInline::kLeanPolicyShift;
+    for (uint32_t k = 0; k < count;) {  // absorb every run that overlaps or adjoins [first, last]
+        if (chunks[k] <= last + 1 && first <= chunks[k + 1] + 1) {
+            first = std::min(first, chunks[k]);
+            last = std::max(last, chunks[k + 1]);
+            chunks[k] = chunks[count - 2];
+            chunks[k + 1] = chunks[count - 1];
+            count -= 2;
+            k = 0;
+            continue;
+        }
+        k += 2;
     }
+    if (count + 2 > max) return false;
+    chunks[count++] = first;
+    chunks[count++] = last;
     return true;
 #else
     (void)chunks, (void)count, (void)max, (void)span;
@@ -1486,13 +1495,14 @@ bool AddChunks(uint32_t* chunks, uint32_t& count, uint32_t max, const Span& span
 #endif
 }
 
-// What ResolveRangeHost reads for a written range besides its address: the chunks' store policy, now.
+// What ResolveRangeHost reads for a written range besides its address: the store policy of the runs' pages, now.
 inline bool PolicyClear(const uint32_t* chunks, uint32_t count) {
 #if MKW_LEAN_MEMORY
     const uint8_t* const policy = MemoryInline::g_leanBase + MemoryInline::kLeanPolicyOffset;
-    for (uint32_t k = 0; k < count; ++k)
-        if (policy[chunks[k]] != 0) return false;
-    return true;
+    uint8_t any = 0;
+    for (uint32_t k = 0; k < count; k += 2)
+        for (uint32_t page = chunks[k]; page <= chunks[k + 1]; ++page) any |= policy[page];
+    return any == 0;
 #else
     (void)chunks, (void)count;
     return false;
