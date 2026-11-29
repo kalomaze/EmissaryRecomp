@@ -59,6 +59,16 @@ extern std::atomic<bool> g_executableWriteGuardEnabled;
 extern std::atomic<uint8_t> g_executableWriteGuardPages[kExecutableWriteGuardPageCount];
 extern std::atomic<uint8_t> g_executableWriteGuardCoarsePages[kExecutableWriteGuardCoarsePageCount];
 extern std::atomic<uint8_t> g_executableWriteGuardMidPages[kExecutableWriteGuardMidPageCount];
+// Head-open pages (lean memory's store policy, memory.cpp RefreshLeanStorePolicy): guarded 4 KiB pages whose first 8
+// bytes no store needs to reach the checked path for, so the page before them is not flagged for them. Set by
+// GuestCodePatch for pages guarded only as code variant dependencies (ProtectVariantRegions) with no variant word in
+// those bytes, cleared for every page a GuestCodePatch::Protect range touches before the range is registered. Indexed
+// by the page's offset in the 1 GiB lean window (HeadOpenIndex), so the physical, cached and uncached views share it.
+inline constexpr uint32_t kHeadOpenPageCount = 1u << (30 - kExecutableWriteGuardPageShift);
+inline constexpr uint32_t HeadOpenIndex(uint32_t address) {
+    return (address & 0x3FFFFFFFu) >> kExecutableWriteGuardPageShift;
+}
+extern std::atomic<uint8_t> g_headOpenPages[kHeadOpenPageCount];
 
 // Two initializer phases, both emitted by the translator's mod data-patch
 // writer. (A third, plain RegisterInitializer/RunInitializers pair existed with

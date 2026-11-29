@@ -30,6 +30,9 @@
 #endif
 #if MKW_LEAN_MEMORY
 #include "lean_window.h"  // the window's address space and its backing, per OS
+#if defined(__linux__)
+#include <unistd.h>  // sysconf
+#endif
 #endif
 
 MemoryInline::PageEntry MemoryInline::g_pageTable[MemoryInline::kPageCount]{};
@@ -138,12 +141,12 @@ template <typename T>
 void MemoryInline::WriteResolvedFallback(uint32_t addr, T value) {
     HZ_PERF_ADD(kHzFallbackWrites, 1);
 #if MKW_LEAN_MEMORY
-    // The lean policy flags a whole 64 KiB chunk when any 4 KiB page in it holds guarded code (RefreshLeanStorePolicy),
-    // so a chunk shared by code and data sends its data stores here too: Project+'s Syriinge trampolines at 0x8105E000
-    // flag the game heap buffer at 0x8105A000-0x8105D000 that memset clears every frame (~0.6% of the game thread).
-    // For a cached-view MEM1/MEM2 store whose pages hold no guarded code, the checked path below ends in exactly the
-    // lean store (WriteScalar: no-op test, dirty mark, HandleExecutableWrite finds no guard, the bytes), so do that
-    // here: dirty marks and the bytes, as LeanTryStore does for an unflagged chunk.
+    // The lean policy flags a 4 KiB page that holds guarded code and, unless the code page is head-open, the page before
+    // it (RefreshLeanStorePolicy), so a store to the page before code, and a store from a runtime native or the
+    // interpreter that tests whole pages, may come here for bytes that hold no code. For a cached-view MEM1/MEM2 store
+    // whose pages hold no guarded code, the checked path below ends in exactly the lean store (WriteScalar: no-op test,
+    // dirty mark, HandleExecutableWrite finds no guard, the bytes), so do that here: dirty marks and the bytes, as
+    // LeanTryStore does for an unflagged chunk.
     {
         const uint32_t offset = addr & 0x0FFFFFFFu;
         const uint32_t top = addr >> 28;
@@ -274,59 +277,90 @@ struct LeanBankCopies {
 };
 std::vector<LeanBankCopies> g_leanBankCopies;  // Memory::Init's; RefreshLeanStorePolicy reads it
 
-// The lean store policy (memory_access.h): one byte per 64 KiB of the window, set where a guest store must take
-// the checked Memory::Write* path. Every chunk not wholly inside a guest region, so a store no region maps raises
-// the checked path's AccessViolation, as without the window (most of those chunks have no backing at all:
-// BackLeanWindow); the MMIO window, so GX FIFO and register writes reach their handlers; every chunk holding an
-// executable 4 KiB page, so writes into code still reach GuestCodePatch. Indexing by the masked address makes every
-// view (physical, cached, uncached) of a page share its flag.
+void StoreViewSync(const uint8_t* policy);
+
+// The lean store policy (memory_access.h): one byte per 4 KiB page of the window, set where a guest store whose first
+// byte lies in the page must take the checked Memory::Write* path. First what the page itself needs (`own`): every page
+// not wholly inside a guest region, so a store no region maps raises the checked path's AccessViolation, as without the
+// window (most of those pages have no backing at all: BackLeanWindow); the MMIO window, so GX FIFO and register writes
+// reach their handlers; every page holding guarded code (the 4 KiB executable write guard), so writes into code still
+// reach GuestCodePatch. Indexing by the masked address makes every view (physical, cached, uncached) of a page share its
+// flag. Then the store policy is `own` plus the page before each page of guarded code that is not head-open: LeanTryStore
+// tests only the first byte's page, and a store of up to 8 bytes may end in the next page (WriteResolvedFallback tests
+// both ends, as the checked path's guard does). A head-open page (RecompMod::g_headOpenPages: guarded only as a code
+// variant dependency, no variant word in its first 8 bytes) needs no checked path for the bytes such a store reaches
+// there, so the page before stays clear for it. The store view (StoreViewSync) follows `own`: a store faults on
+// whichever byte it touches in a read-only page.
+// So a store takes the inline path exactly when no byte of it lies in a page holding guarded code (or outside the
+// regions or in MMIO, as before), except a store starting in the page before a head-open page that ends in that page's
+// first bytes; elsewhere that is when WriteResolvedFallback's fast exit did the same marks and bytes.
 void RefreshLeanStorePolicy() {
     constexpr uint64_t kChunks = MemoryInline::kLeanWindowSize >> MemoryInline::kLeanPolicyShift;
+    constexpr uint32_t kShift = MemoryInline::kLeanPolicyShift;
+    static_assert(MemoryInline::kLeanPolicyShift == RecompMod::kExecutableWriteGuardPageShift,
+                  "a policy page is one guarded code page");
     uint8_t* const policy = MemoryInline::LeanBaseAtInit() + MemoryInline::kLeanPolicyOffset;
     // The range policy (memory_access.h, kLeanRangePolicyOffset) reads "checked" while the store policy changes.
     uint8_t* const rangePolicy = MemoryInline::LeanBaseAtInit() + MemoryInline::kLeanRangePolicyOffset;
     std::memset(rangePolicy, 1, kChunks);
     std::memset(policy, 1, kChunks);
+    // per page: needs the checked path; holds guarded code; a store ending in its first bytes needs the checked path
+    static std::vector<uint8_t> own(kChunks), code(kChunks), headNeeds(kChunks);
+    std::fill(own.begin(), own.end(), uint8_t{1});
+    std::fill(code.begin(), code.end(), uint8_t{0});
     for (const auto& region : Regions()) {
         const uint64_t start = region.config.baseAddress & MemoryInline::kLeanMask;
         const uint64_t end = start + region.storageSize;
-        constexpr uint64_t kChunk = uint64_t{1} << MemoryInline::kLeanPolicyShift;
-        for (uint64_t chunk = (start + kChunk - 1) >> MemoryInline::kLeanPolicyShift;
-             chunk < (end >> MemoryInline::kLeanPolicyShift); ++chunk)
-            policy[chunk] = 0;
+        constexpr uint64_t kChunk = uint64_t{1} << kShift;
+        for (uint64_t chunk = (start + kChunk - 1) >> kShift; chunk < (end >> kShift); ++chunk) own[chunk] = 0;
     }
-    const auto mark = [&](uint32_t address) {
-        policy[(address & MemoryInline::kLeanMask) >> MemoryInline::kLeanPolicyShift] = 1;
-    };
-    for (uint64_t address = 0xCC000000u; address < 0xCE000000u; address += 1u << MemoryInline::kLeanPolicyShift)
-        mark(static_cast<uint32_t>(address));
+    for (uint64_t address = 0xCC000000u; address < 0xCE000000u; address += 1u << kShift)
+        own[(address & MemoryInline::kLeanMask) >> kShift] = 1;
     // The runtime's own tables in the window's top 32 MiB (dirty marks, this policy): no guest store lands there.
-    for (uint64_t address = MemoryInline::kLeanDirtyOffset; address < MemoryInline::kLeanWindowSize;
-         address += 1u << MemoryInline::kLeanPolicyShift)
-        mark(static_cast<uint32_t>(address));
+    for (uint64_t address = MemoryInline::kLeanDirtyOffset; address < MemoryInline::kLeanWindowSize; address += 1u << kShift)
+        own[address >> kShift] = 1;
     for (uint32_t coarse = 0; coarse < MemoryInline::kPageCount; ++coarse) {
         if (RecompMod::g_executableWriteGuardCoarsePages[coarse].load(std::memory_order_relaxed) == 0)
             continue;
         const uint32_t first = coarse * MemoryInline::kWritableSubPagesPerPage;
         for (uint32_t sub = 0; sub < MemoryInline::kWritableSubPagesPerPage; ++sub)
             if (RecompMod::g_executableWriteGuardPages[first + sub].load(std::memory_order_relaxed) != 0)
-                mark((first + sub) << MemoryInline::kWritableSubPageShift);
+                code[(((first + sub) << MemoryInline::kWritableSubPageShift) & MemoryInline::kLeanMask) >> kShift] = 1;
     }
-    // A bank's copies (MEM1's mirrors) share their flags: a store to code through any copy takes the checked path,
-    // where WriteScalar hands GuestCodePatch the code's own address (GuestMemoryMap::Canonical).
+    // Guarded code whose page is not head-open (recomp_mod_loader.h: its index is the page's window offset, as here).
+    static_assert(RecompMod::kHeadOpenPageCount == kChunks, "one head-open flag per policy page");
+    for (uint64_t chunk = 0; chunk < kChunks; ++chunk)
+        headNeeds[chunk] = static_cast<uint8_t>(
+            code[chunk] != 0 && RecompMod::g_headOpenPages[chunk].load(std::memory_order_relaxed) == 0);
+    // A bank's copies (MEM1's mirrors) share their code flags: a store to code through any copy takes the checked path,
+    // where WriteScalar hands GuestCodePatch the code's own address (GuestMemoryMap::Canonical). The head flags merge the
+    // same way (computed before the merge, where only the copy the code was registered at has it), so every copy of a
+    // head-open page is head-open and every copy of any other guarded page is not.
     for (const LeanBankCopies& bank : g_leanBankCopies) {
         if (bank.offsets.size() < 2) continue;
-        constexpr uint32_t kShift = MemoryInline::kLeanPolicyShift;
         for (uint64_t chunk = 0; chunk < (bank.size >> kShift); ++chunk) {
-            uint8_t flags = 0;
-            for (const uint64_t offset : bank.offsets) flags |= policy[(offset >> kShift) + chunk];
-            for (const uint64_t offset : bank.offsets) policy[(offset >> kShift) + chunk] = flags;
+            uint8_t flags = 0, head = 0;
+            for (const uint64_t offset : bank.offsets) {
+                flags |= code[(offset >> kShift) + chunk];
+                head |= headNeeds[(offset >> kShift) + chunk];
+            }
+            for (const uint64_t offset : bank.offsets) {
+                code[(offset >> kShift) + chunk] = flags;
+                headNeeds[(offset >> kShift) + chunk] = head;
+            }
         }
     }
-    // A resolved write range of at most 64 KiB starting in chunk c lies in c and c + 1 (the last chunk's next one is
-    // past the window), so its one test reads both.
+    for (uint64_t chunk = 0; chunk < kChunks; ++chunk) own[chunk] |= code[chunk];
+    // the store policy: own, and the page before guarded code that is not head-open (the window's last page is own: the
+    // runtime's tables)
+    for (uint64_t chunk = 0; chunk < kChunks; ++chunk)
+        policy[chunk] = static_cast<uint8_t>(own[chunk] | (chunk + 1 < kChunks ? headNeeds[chunk + 1] : uint8_t{1}));
+    // A resolved write range of at most 4 KiB (kLeanMaxSegmentRange) starting in page c lies in c and c + 1 (the last
+    // page's next one is past the window: its byte stays set), and so does every byte of every store in it: its one test
+    // reads both pages' own needs (the page after c + 1 cannot matter, as it would for a single store starting there).
     for (uint64_t chunk = 0; chunk + 1 < kChunks; ++chunk)
-        rangePolicy[chunk] = static_cast<uint8_t>(policy[chunk] | policy[chunk + 1]);
+        rangePolicy[chunk] = static_cast<uint8_t>(own[chunk] | own[chunk + 1]);
+    StoreViewSync(own.data());
 }
 
 // The window is reserved address space on every OS (Memory::Init), which backs only what is in use, the same ranges
@@ -345,9 +379,86 @@ void RefreshLeanStorePolicy() {
 uint64_t g_leanBackedBytes = 0;
 // The window's 64 KiB chunks already backed (aliased views share their backing): BackLeanWindow's, and MEM1's and its
 // mirrors' shared views (MapLeanBanks).
-uint8_t g_leanChunkBacked[MemoryInline::kLeanWindowSize >> MemoryInline::kLeanPolicyShift];
+uint8_t g_leanChunkBacked[MemoryInline::kLeanWindowSize >> MemoryInline::kLeanChunkShift];
+constexpr int kLeanMaxViews = static_cast<int>(LeanWindow::kAliasViews) + 1;
+
+// The store view (lean_window.h, g_storeView): which 4 KiB pages of its cached copy (+3 GiB of the aliased view, one GiB
+// up from the store view's base) are read-write now (StoreViewSync keeps them so: backed, and the page needs no checked
+// path of its own).
+uint8_t g_storeViewWritable[MemoryInline::kLeanWindowSize >> MemoryInline::kLeanPolicyShift];
+constexpr uint64_t kStoreViewCachedCopy = 3;  // the alias copy that guest addresses 0x80000000-0xBFFFFFFF store to
+
+void StoreViewFail(const char* what, uint64_t offset, uint64_t size, uint32_t rc) {
+    std::ostringstream message;
+    message << "lean memory: could not " << what << " store view bytes 0x" << std::hex << offset << "+0x" << size
+            << " (error 0x" << rc << ")";
+    throw std::runtime_error(message.str());
+}
+
+// Newly backed window bytes [offset, offset + size) (whole chunks): read-only in every copy of the store view; the cached
+// copy's chunks become read-write at the next StoreViewSync, where the store policy allows it.
+void StoreViewProtectNew(uint64_t offset, uint64_t size) {
+    if (!LeanWindow::g_storeView) return;
+    uint8_t* const window = MemoryInline::LeanBaseAtInit();
+    for (uint64_t k = 1; k < LeanWindow::kAliasViews; ++k)
+        if (const uint32_t rc = LeanWindow::Protect(window + k * MemoryInline::kLeanWindowSize + offset, size, false))
+            StoreViewFail("protect", offset, size, rc);
+    if (offset < LeanWindow::kAliasTail) {
+        const uint64_t tail = std::min<uint64_t>(size, LeanWindow::kAliasTail - offset);
+        if (const uint32_t rc = LeanWindow::Protect(window + LeanWindow::kAliasViews * MemoryInline::kLeanWindowSize + offset,
+                                                    tail, false))
+            StoreViewFail("protect", offset, tail, rc);
+    }
+    constexpr uint32_t kShift = MemoryInline::kLeanPolicyShift;
+    std::memset(g_storeViewWritable + (offset >> kShift), 0, size >> kShift);  // (whole 64 KiB chunks: whole pages)
+}
+
+// The cached copy of the store view in step with the store policy: a 4 KiB page is read-write exactly when it is backed and
+// needs no checked path of its own (`own`, RefreshLeanStorePolicy: a store with no byte in a page that is flagged there
+// takes LeanTryStore's fast path), read-only otherwise. Changes only what differs.
+void StoreViewSync(const uint8_t* own) {
+    if (!LeanWindow::g_storeView) return;
+    constexpr uint32_t kShift = MemoryInline::kLeanPolicyShift;
+    constexpr uint32_t kToChunk = MemoryInline::kLeanChunkShift - kShift;
+    constexpr uint64_t kChunks = MemoryInline::kLeanWindowSize >> kShift;
+    uint8_t* const copy = MemoryInline::LeanBaseAtInit() + kStoreViewCachedCopy * MemoryInline::kLeanWindowSize;
+    const auto backed = [&](uint64_t c) { return g_leanChunkBacked[c >> kToChunk] != 0; };
+    const auto want = [&](uint64_t c) { return static_cast<uint8_t>(backed(c) && own[c] == 0); };
+    for (uint64_t first = 0; first < kChunks;) {
+        if (!backed(first) || want(first) == g_storeViewWritable[first]) {
+            ++first;
+            continue;
+        }
+        const uint8_t writable = want(first);
+        uint64_t last = first + 1;
+        while (last < kChunks && backed(last) && want(last) == writable && g_storeViewWritable[last] != writable) ++last;
+        const uint64_t offset = first << kShift, size = (last - first) << kShift;
+        if (const uint32_t rc = LeanWindow::Protect(copy + offset, size, writable != 0)) StoreViewFail("protect", offset, size, rc);
+        std::memset(g_storeViewWritable + first, writable, last - first);
+        first = last;
+    }
+}
+
+// The aliased view (lean_window.h): the views of `length` bytes of one shared object at window offset `offset` (64 KiB
+// aligned), the object's bytes from `objectOffset`: the window's own and its aliases (+1 ... +4 GiB, and the tail at
+// +5 GiB for what lies in the window's first 64 KiB). Answers how many it wrote to `views` (at most kLeanMaxViews).
+int LeanAliasViews(uint64_t offset, uint64_t objectOffset, uint64_t length, LeanWindow::View* views) {
+    uint8_t* const window = MemoryInline::LeanBaseAtInit();
+    int n = 0;
+    views[n++] = LeanWindow::View{window + offset, objectOffset, length};
+    if (!LeanWindow::g_aliased) return n;
+    for (uint64_t k = 1; k < LeanWindow::kAliasViews; ++k)
+        views[n++] = LeanWindow::View{window + offset + k * MemoryInline::kLeanWindowSize, objectOffset, length};
+    if (offset < LeanWindow::kAliasTail) {
+        const uint64_t tail = std::min<uint64_t>(length, LeanWindow::kAliasTail - offset);
+        views[n++] = LeanWindow::View{window + LeanWindow::kAliasViews * MemoryInline::kLeanWindowSize + offset,
+                                      objectOffset, tail};
+    }
+    return n;
+}
+
 void BackLeanWindow(uint64_t offset, uint64_t size) {
-    constexpr uint32_t kShift = MemoryInline::kLeanPolicyShift;  // backing granularity: one policy chunk, 64 KiB
+    constexpr uint32_t kShift = MemoryInline::kLeanChunkShift;  // backing granularity: 64 KiB
     uint8_t* const backed = g_leanChunkBacked;
     const uint64_t end = (offset + size + (uint64_t{1} << kShift) - 1) >> kShift;
     for (uint64_t first = offset >> kShift; first < end;) {
@@ -359,15 +470,24 @@ void BackLeanWindow(uint64_t offset, uint64_t size) {
         }
         uint8_t* const at = MemoryInline::LeanBaseAtInit() + (first << kShift);
         const uint64_t bytes = (last - first) << kShift;
-        const uint32_t rc = LeanWindow::Commit(at, bytes);
+        uint32_t rc = 0;
+        std::string error;
+        if (LeanWindow::g_aliased) {  // one shared object, at its window offset and its aliases
+            LeanWindow::View views[kLeanMaxViews];
+            const int n = LeanAliasViews(first << kShift, 0, bytes, views);
+            if (!LeanWindow::MapSharedViews(bytes, views, n, &error)) rc = 1;
+        } else {
+            rc = LeanWindow::Commit(at, bytes);
+        }
         if (rc != 0) {
             std::ostringstream message;
             message << "lean memory: could not back window bytes 0x" << std::hex << (first << kShift) << "+0x" << bytes
-                    << " (error 0x" << rc << ")";
+                    << " (error 0x" << rc << (error.empty() ? "" : ": ") << error << ")";
             throw std::runtime_error(message.str());
         }
         std::memset(backed + first, 1, last - first);
         g_leanBackedBytes += bytes;
+        StoreViewProtectNew(first << kShift, bytes);
         first = last;
     }
 }
@@ -568,7 +688,7 @@ std::vector<LeanBankCopies> LeanBankLayout(const std::vector<Memory::RegionConfi
 // Every bank reads zero after. Horizon cannot map one object twice (svcMapMemory moves the pages): there the copies are
 // separate memory, as before this table, and say so in the log; elsewhere a failed mapping ends the start-up.
 void MapLeanBanks(const std::vector<LeanBankCopies>& banks, uint8_t* window) {
-    constexpr uint32_t kShift = MemoryInline::kLeanPolicyShift;
+    constexpr uint32_t kShift = MemoryInline::kLeanChunkShift;
     constexpr uint64_t kChunk = uint64_t{1} << kShift;
     const auto backPrivately = [&](const LeanBankCopies& bank) {
         for (const uint64_t offset : bank.offsets) {
@@ -598,13 +718,24 @@ void MapLeanBanks(const std::vector<LeanBankCopies>& banks, uint8_t* window) {
             marks.push_back(window + marksOffset);
         }
         std::string error = "a copy not 64 KiB aligned, or already backed";
-        if (shareable && LeanWindow::MapShared(bank.size, data.data(), static_cast<int>(data.size()), &error) &&
-            LeanWindow::MapShared(marksSize, marks.data(), static_cast<int>(marks.size()), &error)) {
+        // each copy's views: its window offset and, in the aliased view, its aliases (LeanAliasViews)
+        const auto mapCopies = [&](uint64_t size, const std::vector<uint8_t*>& targets) {
+            std::vector<LeanWindow::View> views;
+            for (uint8_t* const target : targets) {
+                LeanWindow::View v[kLeanMaxViews];
+                const int n = LeanAliasViews(static_cast<uint64_t>(target - window), 0, size, v);
+                views.insert(views.end(), v, v + n);
+            }
+            return LeanWindow::MapSharedViews(size, views.data(), static_cast<int>(views.size()), &error);
+        };
+        if (shareable && mapCopies(bank.size, data) && mapCopies(marksSize, marks)) {
             for (size_t i = 0; i < data.size(); ++i) {
                 const uint64_t dataChunk = static_cast<uint64_t>(data[i] - window) >> kShift;
                 const uint64_t marksChunk = static_cast<uint64_t>(marks[i] - window) >> kShift;
                 std::memset(g_leanChunkBacked + dataChunk, 1, bank.size >> kShift);
                 std::memset(g_leanChunkBacked + marksChunk, 1, marksSize >> kShift);
+                StoreViewProtectNew(dataChunk << kShift, bank.size);
+                StoreViewProtectNew(marksChunk << kShift, marksSize);
             }
             g_leanBackedBytes += bank.size + marksSize;
             for (size_t i = 0; i < marks.size(); ++i)  // each slice's spill byte (often the next copy's first, shared)
@@ -759,19 +890,35 @@ void Memory::Init(const Config& config) {
     // masked address, so the physical, cached and uncached views of MEM1/MEM2 alias by construction.
     // Address space only: BackLeanWindow backs the parts in use. The 64 KiB after it (kLeanGuardSize) stay reserved and
     // unbacked, so a resolved read range's access past the window's end faults (memory_access.h, kLeanRangePolicyOffset).
+    // Linux reserves the aliased view around it (lean_window.h, g_aliased): 64 KiB below, the window and its four
+    // aliases, the tail, 64 KiB after (BRAWL_LEAN_ALIAS=0: the window alone), and makes the store view of it
+    // (g_storeView; BRAWL_LEAN_STORE_VIEW=0: none, every alias read-write).
     static uint8_t* const window = [] {
-        constexpr uint64_t kReserved = MemoryInline::kLeanWindowSize + MemoryInline::kLeanGuardSize;
-        uint8_t* const reserved = LeanWindow::Reserve(kReserved);
+#if defined(__linux__)
+        const char* const env = std::getenv("BRAWL_LEAN_ALIAS");
+        const bool alias = env == nullptr || env[0] != '0';
+        const char* const storeEnv = std::getenv("BRAWL_LEAN_STORE_VIEW");
+        // its protection follows the store policy's 4 KiB pages (StoreViewSync): only with 4 KiB host pages
+        LeanWindow::g_storeView = alias && (storeEnv == nullptr || storeEnv[0] != '0') && sysconf(_SC_PAGESIZE) == 4096;
+#else
+        const bool alias = false;
+#endif
+        const uint64_t below = alias ? MemoryInline::kLeanGuardSize : 0;
+        const uint64_t views = alias ? LeanWindow::kAliasViews * MemoryInline::kLeanWindowSize + LeanWindow::kAliasTail
+                                     : MemoryInline::kLeanWindowSize;
+        uint8_t* const reserved = LeanWindow::Reserve(below + views + MemoryInline::kLeanGuardSize);
 #if defined(_WIN32)
         if (reserved == nullptr)
             throw std::runtime_error("lean memory: could not reserve the 1 GiB guest window (it needs Windows 10 1803 "
                                      "or newer: VirtualAlloc2, MapViewOfFile3)");
 #endif
         if (reserved == nullptr) throw std::runtime_error("lean memory: could not reserve the 1 GiB guest window");
-        return reserved;
+        LeanWindow::g_aliased = alias;
+        return reserved + below;
     }();
     MemoryInline::SetLeanBase(window);
-    BackLeanWindow(MemoryInline::kLeanPolicyOffset, MemoryInline::kLeanWindowSize >> MemoryInline::kLeanPolicyShift);
+    // the store policy and, right after it, the range policy (memory_access.h)
+    BackLeanWindow(MemoryInline::kLeanPolicyOffset, 2 * (MemoryInline::kLeanWindowSize >> MemoryInline::kLeanPolicyShift));
     // The whole MMIO window 0xCC000000-0xCE000000 reads zero (BackLeanWindow). A Wii answers loads anywhere in it, and
     // guest code loads through garbage pointers into it (the game's 0xCC heap fill: P+'s pad hook reads 0xCCCCCD14
     // while sora_melee loads), so a list of the chunks some check runs happened to read is not safe (an earlier version had one:
@@ -785,6 +932,16 @@ void Memory::Init(const Config& config) {
     BrawlDirtyMemory::flatBase = reinterpret_cast<uintptr_t>(window);
     g_leanBankCopies = LeanBankLayout(config.regions);
     MapLeanBanks(g_leanBankCopies, window);
+    // With the store view the JIT marks a store group's bytes once its leader's own store went through (jit_x64_mem.cpp):
+    // the marks of a group's other bytes may lie past a region's slice (where that store then faults), and it finds the marks
+    // from the unmasked address of a cached-view store, so a group starting below 0x80000000 marks up to 3 bytes below the
+    // map. The whole map and the 64 KiB under it are backed so that they land somewhere; nothing reads the marks outside the
+    // regions, and untouched pages cost nothing.
+    if (LeanWindow::g_storeView) {
+        BackLeanWindow(MemoryInline::kLeanDirtyOffset - (uint64_t{1} << MemoryInline::kLeanChunkShift),
+                       uint64_t{1} << MemoryInline::kLeanChunkShift);
+        BackLeanWindow(MemoryInline::kLeanDirtyOffset, BrawlDirtyMemory::kLeanDirtyBlocks + 1);
+    }
 #else
     // Cached, uncached and physical guest aliases share one allocation per RAM
     // bank. Other configured regions own their storage independently.

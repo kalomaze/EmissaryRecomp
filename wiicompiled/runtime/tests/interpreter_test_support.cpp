@@ -33,10 +33,6 @@ struct TestAbiTable {
 constexpr TestAbiTable kTestAbi;
 }  // namespace
 extern "C" const uint32_t g_mkwGuestFloatAbiCount = kTestAbiCount;
-#if defined(_WIN32)
-// No code variants here. Elsewhere the interpreter reads the count through a weak reference; Windows needs the symbol.
-extern "C" const uint32_t g_mkwCodeVariantCount = 0u;
-#endif
 extern "C" const MkwGuestFloatAbi g_mkwGuestFloatAbi[kTestAbiCount] = {
 #define A(i) kTestAbi.entries[i]
 #define A8(i) A(i), A(i + 1), A(i + 2), A(i + 3), A(i + 4), A(i + 5), A(i + 6), A(i + 7)
@@ -79,6 +75,7 @@ std::atomic<bool> g_executableWriteGuardEnabled{false};
 std::atomic<uint8_t> g_executableWriteGuardPages[kExecutableWriteGuardPageCount]{};
 std::atomic<uint8_t> g_executableWriteGuardCoarsePages[kExecutableWriteGuardCoarsePageCount]{};
 std::atomic<uint8_t> g_executableWriteGuardMidPages[kExecutableWriteGuardMidPageCount]{};
+std::atomic<uint8_t> g_headOpenPages[kHeadOpenPageCount]{};
 uint32_t CurrentTranslatedExecutionAddress() noexcept { return 0; }
 // The address of the last store the checked path reported as one into code (guest_memory_map_tests reads it).
 std::atomic<uint32_t> g_testLastExecutableWrite{0};
@@ -126,6 +123,7 @@ static void TestContinuation(CpuContext* ctx) { ctx->gpr[3] = 0x55; }
 void (*ContinuationAt(uint32_t address))(CpuContext*) {
     return address == 0x8000d004u ? TestContinuation : nullptr;
 }
+bool ContinuationPossibleAt(uint32_t address) { return address == 0x8000d004u; }
 
 // A double of the patch machinery for the call tests: a small table saying where a call of a "patched" registered function X runs
 // guest code (TestSetInterpreted(X, X'); X' 0: the function's own body runs). The test's function for X does what RunPatched does

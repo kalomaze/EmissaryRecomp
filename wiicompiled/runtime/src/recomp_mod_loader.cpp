@@ -201,6 +201,7 @@ std::atomic<bool> g_executableWriteGuardEnabled{false};
 std::atomic<uint8_t> g_executableWriteGuardPages[kExecutableWriteGuardPageCount]{};
 std::atomic<uint8_t> g_executableWriteGuardCoarsePages[kExecutableWriteGuardCoarsePageCount]{};
 std::atomic<uint8_t> g_executableWriteGuardMidPages[kExecutableWriteGuardMidPageCount]{};
+std::atomic<uint8_t> g_headOpenPages[kHeadOpenPageCount]{};
 
 void RegisterMemoryInitializer(InitializerFn fn) {
     if (!fn) {

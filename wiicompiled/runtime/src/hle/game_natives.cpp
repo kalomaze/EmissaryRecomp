@@ -187,7 +187,7 @@ inline void Bump(std::atomic<uint64_t>& counter, uint64_t n = 1) {
 #if MKW_LEAN_MEMORY
 // ---------------------------------------------------------------------------------------------------------------
 // Lean memory (memory_access.h; g3d_calc.cpp's helpers): guest address & kLeanMask is the offset into one host window;
-// rollback's dirty marks are one byte per 64 guest bytes; a 64 KiB chunk with a non-zero policy byte sends stores to
+// rollback's dirty marks are one byte per 64 guest bytes; a 4 KiB page with a non-zero policy byte sends stores to
 // the checked path.
 // ---------------------------------------------------------------------------------------------------------------
 inline uint8_t* Window() { return MemoryInline::g_leanBase; }
