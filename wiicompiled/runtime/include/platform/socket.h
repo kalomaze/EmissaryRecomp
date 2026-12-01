@@ -1,6 +1,6 @@
 #pragma once
 
-// Host sockets use the same Winsock/BSD split as netplay/net_socket.cpp.
+// Host sockets: the Winsock/BSD split.
 #include <stdexcept>
 #ifdef _WIN32
 #ifndef NOMINMAX

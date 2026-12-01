@@ -171,10 +171,10 @@ void OnRetrace(uint32_t retraceCount) {
         }();
         if (file) {
             // The AX mix worker writes guest audio buffers asynchronously; hashing mid-mix made MEM1 differ between
-            // runs of one build (~half the lines). Wait for it, as the netplay hash does (netplay_session.cpp).
+            // runs of one build (~half the lines). Wait for it.
             AxDspHle::JoinMixWorker();
             const Digest digest = HashGuestMemory();
-            // Fifth column: the netplay gameplay checksum (fighters, RNG, frame counters); its pointer walk can
+            // Fifth column: the rollback gameplay checksum (fighters, RNG, frame counters); its pointer walk can
             // fault on half-built state during boot, which counts as 0.
             uint32_t gameplay = 0;
             try {

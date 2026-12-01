@@ -1,4 +1,4 @@
-"""Reads textures and fonts out of Brawl's files (ARC .pac, BRRES TEX0, BRFNT): enough for the launcher's art.
+"""Reads textures and fonts out of Brawl's files (ARC .pac, BRRES TEX0, BRFNT): enough for tools/make_icon.py.
    python tools/brawl_assets.py find <disc files dir> <word>...     lists TEX0 / font names containing a word
    python tools/brawl_assets.py tex <file> <texture name> <out.png> decodes one texture (first mip level)"""
 import os

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The macOS program of a release (tools/release.py runs it on a Mac): builds <commit> of <repo> with Brawl Online's
 # core at its brawl_online.lock, in ~/emissary-release-macos, and copies what the download needs to <out>: Emissary.app
-# (the program, named and with its icon for macOS), dsp_coef.bin, cacert.pem, wii_bootstrap/ and Sys/ (Brawl Online's
+# (the program, named and with its icon for macOS), dsp_coef.bin, wii_bootstrap/ and Sys/ (Brawl Online's
 # region sets).
 #   tools/release-macos.sh <repo> <extracted disc DATA> <out> <jobs> <tag> <commit>
 # EMISSARY_RELEASE_IN_PLACE=1 builds <repo> itself, a checkout of <commit> (CI), in $EMISSARY_RELEASE_WORK/build.
@@ -66,7 +66,7 @@ cat >"$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 plutil -lint "$app/Contents/Info.plist" >/dev/null
-cp "$native/dsp_coef.bin" "$native/cacert.pem" "$out/"
+cp "$native/dsp_coef.bin" "$out/"
 cp -R "$native/wii_bootstrap" "$native/Sys" "$out/"
 # The libraries the build made itself (CMake's FetchContent, under _deps: libpng, when it is shared) go in the bundle's
 # Frameworks; the build's rpath points into the build folder: @executable_path/../Frameworks instead.

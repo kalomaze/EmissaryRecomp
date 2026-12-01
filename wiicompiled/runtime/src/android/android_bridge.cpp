@@ -1,4 +1,4 @@
-// Android activity restart hook for network sessions.
+// Android activity restart hook for the game restart (game_restart.cpp).
 #if defined(__ANDROID__)
 
 #include <SDL3/SDL_system.h>
@@ -9,7 +9,7 @@
 
 namespace AndroidBridge {
 
-// Network play: ask the activity to start the game again in a fresh process (GameActivity
+// Restart the game: ask the activity to start it again in a fresh process (GameActivity
 // .restartForSession), then park this thread until Android ends the process.
 bool RestartGame() {
     auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());

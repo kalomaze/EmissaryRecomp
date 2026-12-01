@@ -369,7 +369,7 @@ int64_t SteadyNs() {
 }  // namespace
 
 void StandStill() {
-    // As netplay_ui's OnSessionStall: at most about 60 presents a second while nothing moves.
+    // As main.cpp's PresentWhileBusy: at most about 60 presents a second while nothing moves.
     static int64_t last = 0;
     const int64_t now = SteadyNs();
     if (now - last < 15'000'000) return;

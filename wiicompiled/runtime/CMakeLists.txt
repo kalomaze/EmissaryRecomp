@@ -271,26 +271,23 @@ if(NOT MKW_NATIVE_PREBUILT_DIR)
     endif()
 endif()
 
-# TLS for non-Windows guest network HLE (runtime/src/hle/net/network_ssl.cpp) - the Windows path
-# uses Schannel (a Windows-only OS API), which has no equivalent on Linux/Android, so this project
-# needs its own TLS library there. mbed TLS was chosen over OpenSSL specifically because it cross-
-# compiles cleanly for Android with nothing beyond a plain C toolchain (no perl/asm build-script
-# dependency the way OpenSSL's build has), matching how this project already prefers toolchain-
-# simple libraries (see Crypto++ above, similarly stripped of ASM/SIMD for portability).
+# Mbed TLS. The runtime itself no longer uses it (the guest network HLE that did is gone); it stays
+# for Brawl Online's core (cmake/PublicProducts.cmake, BRAWL_ONLINE_ROOT), whose standalone build
+# reuses the MbedTLS::mbedtls / mbedtls targets defined here instead of adding its own copy from
+# dolphin/Externals/mbedtls: its curl's TLS and Spectate's SHA-256 link against this one.
 # The from-source build fetches a pinned upstream tarball with a checked SHA-256.
 # The Linux native prebuilt package instead ships its compiled archives and headers.
 # Bump both values in cmake/MbedTLSPin.cmake when updating; the hash comes from
 # upstream's signed `mbedtls-<version>-sha256sum.txt` release asset.
 #
 # The alias exists on every platform so the link lines in cmake/PublicProducts.cmake stay
-# platform-independent, but it is only populated where network_ssl.cpp actually compiles the mbed
-# TLS path (`#ifndef _WIN32`). Windows keeps Schannel and must not fetch anything: its builds run
-# with FETCHCONTENT_FULLY_DISCONNECTED=ON against the offline dependency set prepared by
-# Launcher/Prepare-Dependencies.ps1, so an unconditional fetch would fail a clean configure there
-# and would also add a dependency Windows never links.
+# platform-independent. Windows must not fetch anything: its builds run with
+# FETCHCONTENT_FULLY_DISCONNECTED=ON against the offline dependency set prepared by
+# Launcher/Prepare-Dependencies.ps1, so an unconditional fetch would fail a clean configure there.
+# Horizon has no Brawl Online core, so nothing there needs it either.
 add_library(mkw_mbedtls INTERFACE)
 add_library(mkw::mbedtls ALIAS mkw_mbedtls)
-if(NOT MKW_PLATFORM_WINDOWS)
+if(NOT MKW_PLATFORM_WINDOWS AND NOT MKW_PLATFORM_SWITCH)
     include("${CMAKE_CURRENT_LIST_DIR}/cmake/MbedTLSPin.cmake")
     if(NOT MKW_NATIVE_PREBUILT_DIR)
         include(FetchContent)
@@ -304,16 +301,7 @@ if(NOT MKW_PLATFORM_WINDOWS)
         set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
         set(MBEDTLS_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
         set(DISABLE_PACKAGE_CONFIG_AND_INSTALL ON CACHE BOOL "" FORCE)
-        if(MKW_PLATFORM_SWITCH)
-            set(MBEDTLS_USER_CONFIG_FILE "${CMAKE_CURRENT_LIST_DIR}/cmake/mbedtls-horizon.h" CACHE FILEPATH "" FORCE)
-        endif()
         FetchContent_MakeAvailable(mkw_mbedtls_upstream)
-        if(MKW_PLATFORM_SWITCH)
-            # libnx's sockets and newlib's clocks are the POSIX ones Mbed TLS's Unix paths use.
-            foreach(target mbedcrypto mbedx509 mbedtls)
-                target_compile_definitions(${target} PRIVATE __unix__=1)
-            endforeach()
-        endif()
         target_link_libraries(mkw_mbedtls INTERFACE MbedTLS::mbedtls MbedTLS::mbedx509 MbedTLS::mbedcrypto)
     endif()
 endif()

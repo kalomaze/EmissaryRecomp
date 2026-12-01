@@ -5,7 +5,4 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
-  <ItemGroup>
-    <Compile Include="../../launcher/WiiDisc.cs" Link="WiiDisc.cs" />
-  </ItemGroup>
 </Project>

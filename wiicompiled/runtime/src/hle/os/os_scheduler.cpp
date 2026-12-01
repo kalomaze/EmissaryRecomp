@@ -492,15 +492,6 @@ extern "C" void OSWakeupThread_HLE(CpuContext* ctx)
     WakeupThreadQueue(ctx, true);
 }
 
-void OS_HLE_WakeupThreadNoReschedule(CpuContext* ctx, uint32_t waitQueue)
-{
-    CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
-    const uint32_t savedR3 = cpu->gpr[3];
-    cpu->gpr[3] = waitQueue;
-    WakeupThreadQueue(cpu, false);
-    cpu->gpr[3] = savedR3;
-}
-
 PPC_NATIVE_OVERRIDE_VOID(801E187C, OSWakeupThread_HLE, (CpuContext* ctx), (ctx));
 
 extern "C" void OSSleepThread_HLE(CpuContext* ctx);

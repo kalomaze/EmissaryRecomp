@@ -5,17 +5,12 @@
 #include <cstdlib>
 #include <filesystem>
 extern "C" uint8_t* aurora_load_png_rgba(const char* path, uint32_t* width, uint32_t* height);
-#include "netplay/game_layout.h"
-#include "netplay/menu_kit.h"
-#include "netplay_start.h"
+#include "menu/game_layout.h"
+#include "menu/menu_kit.h"
+#include "game_restart.h"
 #include "save_states.h"
-#include "updates.h"
 #include "brawl_version.h"
-#include "netplay_lobby.h"
-#include "netplay_session.h"
-#include "netplay_ui.h"
 #include "settings_overlay.h"
-#include "online_menu.h"
 #include "graphics_info.h"
 #include "hle/gecko.h"
 #include "audio_backend.h"
@@ -1132,53 +1127,6 @@ void DrawAudioSettings() {
     }
 }
 
-// LAN Play: this PC's addresses for other players, and the devices asked for rooms directly
-// (Tailscale doesn't carry broadcasts; netplay_lobby.h). Peers from `tailscale status` are asked
-// anyway; this is for typing in a device's Tailscale name or address by hand.
-void DrawLanPlaySettings() {
-    static std::vector<std::string> ownAddresses;
-    static uint64_t ownAddressesAt = 0;
-    if (ownAddressesAt == 0 || SDL_GetTicks() - ownAddressesAt > 2000) {
-        ownAddresses = NetplayLobby::OwnAddresses();
-        ownAddressesAt = SDL_GetTicks();
-    }
-    ImGui::TextUnformatted("Rooms are found on your Wi-Fi by themselves, and over Tailscale through");
-    ImGui::TextUnformatted("the devices in `tailscale status` and the ones below.");
-    ImGui::Separator();
-    ImGui::TextUnformatted("This PC (tell other players one of these):");
-    for (const auto& address : ownAddresses) {
-        ImGui::BulletText("%s%s", address.c_str(), address.rfind("100.", 0) == 0 ? "  (Tailscale)" : "");
-    }
-    ImGui::Separator();
-    ImGui::TextUnformatted("Devices asked for rooms directly:");
-    const auto known = NetplayLobby::KnownDevices();
-    if (known.empty()) {
-        ImGui::TextDisabled("none yet: playing together adds them");
-    }
-    for (const auto& device : known) {
-        ImGui::PushID(device.c_str());
-        if (ImGui::SmallButton("Remove")) {
-            NetplayLobby::RemoveKnownDevice(device);
-        }
-        ImGui::SameLine();
-        ImGui::TextUnformatted(device.c_str());
-        ImGui::PopID();
-    }
-    static char entry[128] = {};
-    static std::string result;
-    ImGui::SetNextItemWidth(260.0f);
-    const bool submitted = ImGui::InputTextWithHint("##add-device", "Tailscale name or address", entry, sizeof(entry),
-                                                    ImGuiInputTextFlags_EnterReturnsTrue);
-    ImGui::SameLine();
-    if ((ImGui::Button("Add") || submitted) && entry[0] != '\0') {
-        result = NetplayLobby::AddKnownDevice(entry) ? std::string("Added ") + entry : "Already in the list, or not a name";
-        entry[0] = '\0';
-    }
-    if (!result.empty()) {
-        ImGui::TextDisabled("%s", result.c_str());
-    }
-}
-
 void DrawGraphicsSettings() {
     g_displayMode = static_cast<int>(aurora_get_display_mode());
     // NSMBW: the aspect (original 4:3, 16:9, fill) lives in the Aspect menu (DisplaySettings).
@@ -1918,11 +1866,11 @@ void DrawStartupScreen() {
                                      0xB8BCCBFFu, 1.0f, 1, 1);
                 // How to reach the settings, along the card's bottom edge.
 #if MKW_BRAWL_ONLINE_CORE
-                // Brawl Online's build: online play is the launcher's; no save states, fast-forward or the
-                // recomp's own netplay (a save state or fast-forward in a match would leave the other player).
+                // Brawl Online's build: online play is the launcher's; no save states or fast-forward (a save
+                // state or fast-forward in a match would leave the other player).
                 const auto hint = GameLayout::Utf16("F10, Home or hold START = options");
 #else
-                const auto hint = GameLayout::Utf16("F10 or Home = options   F5 / F7 = save / load state   F8 = fast-forward   F9 = online");
+                const auto hint = GameLayout::Utf16("F10 or Home = options   F5 / F7 = save / load state   F8 = fast-forward");
 #endif
                 GameLayout::DrawText(list, view, small, hint, 0.0f, cardY - hh + 16.0f + bob, Fit(small, hint, 12.0f),
                                      0x8E93A6FFu, 0x8E93A6FFu, 1.0f, 1, 1);
@@ -2169,11 +2117,6 @@ void DrawTopBar() {
 
 #if !MKW_BRAWL_ONLINE_CORE
     if (bool fast = g_fastForward.load(); ImGui::MenuItem("Fast-forward (F8)", nullptr, &fast)) g_fastForward.store(fast);
-
-    if (ImGui::MenuItem("Online (F9)")) {
-        OnlineMenu::SetOpen(true);
-        SetTopBarVisible(false);
-    }
 #endif
 
     if (ImGui::BeginMenu("Controller settings")) {
@@ -2183,13 +2126,6 @@ void DrawTopBar() {
         DrawRebindPrompt();
         ImGui::EndMenu();
     }
-
-#if !MKW_BRAWL_ONLINE_CORE
-    if (ImGui::BeginMenu("LAN Play")) {
-        DrawLanPlaySettings();
-        ImGui::EndMenu();
-    }
-#endif
 
     const std::string audioLabel = g_audioMuted
         ? "Audio: Muted"
@@ -2285,7 +2221,7 @@ void PersistDisplayModeIfChanged() {
 
 void ApplyInputBlockState() {
     const bool blocked = controller_mapping_wizard::IsActive() || g_rebind.active ||
-                         g_exitPromptOpen || g_topBarVisible || StartupScreenVisible() || OnlineMenu::IsOpen();
+                         g_exitPromptOpen || g_topBarVisible || StartupScreenVisible();
 #if MKW_BRAWL_ONLINE_CORE
     // Brawl Online's chat box has the keyboard: the keyboard and mouse bindings rest meanwhile, and
     // controllers play on (as in Dolphin).
@@ -2374,12 +2310,6 @@ void HandleEvents(const AuroraEvent* events) noexcept {
             g_notice = "Save state slot " + std::to_string(SaveStates::Slot() + 1) + ": " + SaveStates::Describe(SaveStates::Slot());
             g_noticeFrames = 60 * 3;
         }
-        // F9: the online play menu.
-        if (!g_rebind.active && IsToggleKey(ev->sdl, SDL_SCANCODE_F9)) {
-            OnlineMenu::SetOpen(!OnlineMenu::IsOpen());
-            if (OnlineMenu::IsOpen()) SetTopBarVisible(false);
-            ApplyInputBlockState();
-        }
 #else
         // Keys typed into Brawl Online's chat box are not hotkeys.
         if (BrawlOnlineCore::UiBlocksInput() && ev->sdl.type == SDL_EVENT_KEY_DOWN) continue;
@@ -2396,7 +2326,7 @@ void HandleEvents(const AuroraEvent* events) noexcept {
         if (!g_rebind.active && IsToggleKey(ev->sdl, SDL_SCANCODE_ESCAPE)) {
             if (g_exitPromptOpen) {
                 g_exitPromptOpen = false;
-            } else if (!g_topBarVisible && !wizardWasActive && !OnlineMenu::IsOpen() && !StartupScreenVisible() &&
+            } else if (!g_topBarVisible && !wizardWasActive && !StartupScreenVisible() &&
                        !EscapeIsAGameKey()) {
                 SetTopBarVisible(true);
                 g_menu.escapeHeld = true;
@@ -2435,7 +2365,7 @@ bool ShowFps() noexcept {
 int GameSpeed() noexcept { return g_gameSpeed.load(std::memory_order_relaxed); }
 
 bool FastForward() noexcept {
-    return g_fastForward.load(std::memory_order_relaxed) && !NetplaySession::Active();
+    return g_fastForward.load(std::memory_order_relaxed);
 }
 
 void SetVSync(bool enabled) noexcept {
@@ -2512,7 +2442,6 @@ void Draw() noexcept {
     if (!StartupScreenVisible()) {
         DrawShaderCompilationStatus();
     }
-    NetplayUi::Draw();
     DrawFpsOverlay();
     PollMenuButton();
     DrawOptionsMenu();
@@ -2530,7 +2459,6 @@ void Draw() noexcept {
 #endif
     ApplyInputBlockState();
     DrawStartupScreen();
-    OnlineMenu::Draw();  // above the title card: the launcher can open it at start
 }
 
 void SetBusyProgress(const char* label, float fraction) noexcept {

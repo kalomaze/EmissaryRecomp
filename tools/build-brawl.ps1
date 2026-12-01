@@ -1,6 +1,6 @@
 # Windows release build of Super Smash Bros. Brawl: build.cmake (the same build as on Linux) with the release's
 # pinned llvm-mingw toolchain, the engine as a DLL started by a small loader exe, and the C++/WinRT headers for the
-# media-session monitor. The result is copied to Play\, which tools\package-brawl.ps1 packages.
+# media-session monitor. The result is copied to Play\ (tools\release.py packages releases).
 #   powershell -ExecutionPolicy Bypass -File tools\build-brawl.ps1 [-Disc <image> | -Game <extracted disc>] [-Jobs N] [-OldCpu]
 #       [-BrawlOnline lock|off|<brawlonline.net checkout>] [-ReleaseVersion v0.7.0] [-NoPlay]
 # -Disc builds from a disc image (only its code is extracted, into the build folder); without it the build reads the
@@ -36,7 +36,7 @@ if ($Jobs -le 0) {
 if (-not (Test-Path -LiteralPath (Join-Path $toolchain 'llvm-mingw\bin\clang++.exe'))) {
     & (Join-Path $launcherScripts 'Prepare-PortableTools.ps1') -Destination $toolchain
 }
-# The pinned dependency trees: their license files go into the release (package-brawl.ps1, package-linux.sh).
+# The pinned dependency trees: their license files go into the release (tools/release.py).
 $dependencies = Join-Path $root 'wiicompiled\Dependencies'
 $cppWinRt = Join-Path $dependencies 'cppwinrt'
 if (-not (Test-Path -LiteralPath (Join-Path $cppWinRt 'winrt\base.h'))) {

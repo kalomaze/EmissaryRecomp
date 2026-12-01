@@ -12,7 +12,6 @@
 #include "hle_stubs.h"
 #include "ppc_runtime.h"
 #include "runtime_log.h"
-#include "hle/net/network.h"
 #include "generated/RuntimeConfig.h"
 #include "os_internal.h"
 
@@ -264,15 +263,7 @@ bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
         }
     }
 
-    // Host DNS workers never touch guest memory. Commit their output here on
-    // the scheduler thread, waking synchronous IOS waiters or queuing async IOS
-    // callbacks before the callback drain below.
     bool completionNeedsReschedule = handledAny;
-    if (Network_HLE_ProcessCompletions(cpu)) {
-        handledAny = true;
-        completionNeedsReschedule = true;
-    }
-
     if (DvdProcessPendingCallbacks(cpu)) {
         handledAny = true;
         completionNeedsReschedule = true;

@@ -913,7 +913,7 @@ __attribute__((constructor(103))) static void StartSampler(void) {
 // POSIX calls that newlib declares but libnx does not implement. Horizon has no signals, child
 // processes or pipes for an application, so those report failure the way POSIX allows and every
 // caller already handles (SDL's quit signals, sqlite's file ownership, imgui's open-in-shell,
-// netplay's restart and matchmaker helpers, the log transcript pipe).
+// the game's restart, the log transcript pipe).
 
 int sigaction(int sig, const struct sigaction* action, struct sigaction* old) {
     (void)sig; (void)action;

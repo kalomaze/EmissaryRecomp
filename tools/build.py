@@ -217,7 +217,7 @@ def build_game(args, game, build):
     source_files = [os.fsdecode(raw) for raw in source_files if raw and
                     not (ROOT / os.fsdecode(raw)).is_relative_to(build) and
                     (raw.startswith((b'wiicompiled/', b'tools/disc-extract/')) or
-                     raw in (b'launcher/WiiDisc.cs', b'tools/build.py'))]
+                     raw == b'tools/build.py')]
     work = build / 'source'
     source_stamp = build / 'sources.json'
     previous = json.loads(source_stamp.read_text()) if source_stamp.exists() else {}

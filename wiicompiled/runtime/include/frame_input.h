@@ -8,7 +8,7 @@
 // Deterministic mode (det_clock.h): the Wii Remotes every guest read sees during one frame. KPAD and
 // WPAD normally read the controllers live, which would let a press land on different frames on
 // different devices; in this mode all four channels are latched at each VI retrace and held until
-// the next one. Network play swaps the latch source for every player's input for that frame.
+// the next one.
 namespace FrameInput {
 
 // A GameCube controller port as PADRead reports it (Brawl's main input).
@@ -36,16 +36,11 @@ void Latch(uint32_t retraceCount);
 void Relatch();
 const Remote& Get(uint32_t chan);
 
-// The local controllers as one frame (what Latch uses without a network source). Neutral while an
+// The local controllers as one frame (what Latch uses). Neutral while an
 // overlay owns input.
 Frame SampleLocal();
 // The local GameCube ports as SampleLocal would read them now, changing nothing (no harness poll counted, no script
 // stepped): Brawl Online's looks between the game's reads. False while a test script drives the pads.
 bool PeekLocal(GcPad* pads);
-
-// Network play: fills `frame` for `retraceCount`, waiting until every player's input for it has
-// arrived. nullptr restores local sampling.
-using Source = void (*)(uint32_t retraceCount, Frame& frame);
-void SetSource(Source source);
 
 } // namespace FrameInput

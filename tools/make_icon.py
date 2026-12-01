@@ -1,7 +1,7 @@
-"""The Smash Ball icon (launcher, game exe and game window) from the game's own Smash Ball textures: the rainbow
+"""The Smash Ball icon (game exe, game window and title card) from the game's own Smash Ball textures: the rainbow
 core wrapped round a sphere with the Smash emblem on its face, as the item looks in a match.
    python tools/make_icon.py [disc files dir, default Disc/DATA/files]
-Writes launcher/art/smash_ball.png and wiicompiled/runtime/assets/icon/brawl.ico."""
+Writes tools/smash_ball.png (the title card's art) and wiicompiled/runtime/assets/icon/brawl.ico."""
 import math
 import os
 import sys
@@ -90,8 +90,7 @@ def main():
     frames = [ball.resize((s, s), Image.LANCZOS) for s in sizes]
     frames[-1].save(os.path.join(ROOT, "wiicompiled/runtime/assets/icon/brawl.ico"),
                     sizes=[(s, s) for s in sizes], append_images=frames[:-1])
-    os.makedirs(os.path.join(ROOT, "launcher/art"), exist_ok=True)
-    ball.resize((256, 256), Image.LANCZOS).save(os.path.join(ROOT, "launcher/art/smash_ball.png"))
+    ball.resize((256, 256), Image.LANCZOS).save(os.path.join(ROOT, "tools/smash_ball.png"))
     print("icons written")
 
 

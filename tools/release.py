@@ -133,7 +133,7 @@ def stage_common(top: Path, info: dict, newline: str):
             if f.is_file() and re.match(r'^(LICEN[CS]E|COPYING|NOTICE)', f.name):
                 shutil.copyfile(f, top / 'licenses' / f'{folder.name}-{f.stem}.txt')
     (top / 'startup').mkdir(exist_ok=True)
-    shutil.copyfile(ROOT / 'launcher/art/smash_ball.png', top / 'startup/smash_ball.png')  # the title card's Smash Ball
+    shutil.copyfile(TOOLS / 'smash_ball.png', top / 'startup/smash_ball.png')  # the title card's Smash Ball
     text = (TOOLS / 'release-README.txt').read_text(encoding='utf-8')
     for key, value in (('{VERSION}', info['version']), ('{CORE}', info['brawlOnline'])):
         text = text.replace(key, value)
@@ -194,11 +194,11 @@ def stage_linux(stage: Path, native: Path, info: dict, system: str = 'Linux') ->
         shutil.rmtree(stage)
     top.mkdir(parents=True)
     program = 'Emissary.app/Contents/MacOS/Emissary' if system == 'macOS' else 'WiiCompiled'
-    for need in (program, 'dsp_coef.bin', 'cacert.pem', 'wii_bootstrap', 'Sys/Rollback'):
+    for need in (program, 'dsp_coef.bin', 'wii_bootstrap', 'Sys/Rollback'):
         if not (native / need).exists():
             raise RuntimeError(f'missing {native / need}: the {system} build did not finish')
     for f in sorted(native.iterdir()):
-        if f.is_file():  # WiiCompiled, any library it bundles, dsp_coef.bin, cacert.pem
+        if f.is_file():  # WiiCompiled, any library it bundles, dsp_coef.bin
             shutil.copyfile(f, top / f.name)
     if system == 'macOS':
         copy_tree(native / 'Emissary.app', top / 'Emissary.app')

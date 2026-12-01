@@ -10,7 +10,6 @@
 #include "memory.h"
 #include "nand_path.h"
 #include "nand_save_probe.h"
-#include "hle/net/network.h"
 #include "recomp_mod_loader.h"
 #include "runtime_config.h"
 #include "wii_es_crypto.h"

@@ -70,7 +70,6 @@ EmissaryRecomp/
   Emissary.app/          macOS: the program as an app (Contents/MacOS/Emissary, Info.plist, Emissary.icns), so the
                          Dock, the menu bar and Cmd-Tab show "Emissary" and its icon; libraries the build made itself
                          in Contents/Frameworks; signed ad hoc. Its files are the ones beside it.   (macOS)
-  cacert.pem             TLS roots for the game's own HTTPS (Schannel on Windows)    (Linux, macOS)
   dsp_coef.bin           the Wii DSP coefficient ROM
   wii_bootstrap/         the Wii's first-run NAND files
   Sys/Rollback/          Brawl Online's rollback region sets (gp-v*.json), read beside the program
@@ -139,7 +138,7 @@ python tools\release.py --game D:\path\to\extracted\DATA --prerelease rc.1 --pub
 
 1. The Linux program: `tools/release-linux.sh` in the WSL distro `EmissaryRecomp-Build` (below) clones the commit into
    `~/emissary-release` (a build on `/mnt/<drive>` is many times slower), builds it with the core from the lock and
-   copies the program, the libraries the build made itself (with RUNPATH `$ORIGIN`), `dsp_coef.bin`, `cacert.pem`,
+   copies the program, the libraries the build made itself (with RUNPATH `$ORIGIN`), `dsp_coef.bin`,
    `wii_bootstrap/` and `Sys/` to `dist/<tag>/linux-native/`. It checks that the program finds every library. (CI
    builds its own checkout in place: `EMISSARY_RELEASE_IN_PLACE=1`.)
 2. Both Windows engines: `tools/build-brawl.ps1 -NoPlay -BrawlOnline lock -ReleaseVersion <tag>` (`build/release`,

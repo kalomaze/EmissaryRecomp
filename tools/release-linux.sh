@@ -2,7 +2,7 @@
 # The Linux program of a release (tools/release.py runs it, in WSL on Windows): builds <commit> of <repo> with Brawl
 # Online's core at its brawl_online.lock, in ~/emissary-release (Linux's own disk: a build on /mnt/<drive> is many
 # times slower), and copies what the download needs to <out>: WiiCompiled (finding its libraries beside it), the
-# libraries the build made itself, if it links any, dsp_coef.bin, cacert.pem, wii_bootstrap/ and Sys/ (Brawl Online's region sets).
+# libraries the build made itself, if it links any, dsp_coef.bin, wii_bootstrap/ and Sys/ (Brawl Online's region sets).
 #   tools/release-linux.sh <repo> <extracted disc DATA> <out> <jobs> <tag> <commit>
 # EMISSARY_RELEASE_IN_PLACE=1 builds <repo> itself, a checkout of <commit> on Linux's own disk (CI), in
 # $EMISSARY_RELEASE_WORK/build.
@@ -33,7 +33,7 @@ cmake "-DGAME=$game" "-DBUILD_DIR=$build" "-DJOBS=$jobs" -DBRAWL_ONLINE=lock "-D
 
 native=$build/native
 rm -rf "$out" && mkdir -p "$out"
-cp "$native/WiiCompiled" "$native/dsp_coef.bin" "$native/cacert.pem" "$out/"
+cp "$native/WiiCompiled" "$native/dsp_coef.bin" "$out/"
 cp -r "$native/wii_bootstrap" "$native/Sys" "$out/"
 # The libraries the build made itself (CMake's FetchContent, under _deps) ship beside the program; the system's are
 # the player's. The build's RUNPATH points into the build folder: $ORIGIN instead.

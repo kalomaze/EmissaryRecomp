@@ -66,9 +66,6 @@ extern "C" int HorizonDisplaySize(unsigned* width, unsigned* height);  // platfo
 #include "save_states.h"
 #include "guest_code_patch.h"
 #include "hle/storage/sd_card.h"
-#include "netplay_ui.h"
-#include "netplay_start.h"
-#include "netplay_session.h"
 #include "platform/host_platform.h"
 #include "platform/huge_text.h"
 #include <optional>
@@ -878,7 +875,7 @@ void SetRuntimeExitCodeImpl(int code) {
 
 } // namespace
 
-// Before the process replaces itself (a Linux restart into a network session, netplay_start.cpp): the console gets
+// Before the process replaces itself (a Linux restart of the game, game_restart.cpp): the console gets
 // its own stdout and stderr back, since the new image keeps those descriptors but not the thread that drained the
 // transcript pipe behind them, and would block on its first full pipe.
 void RuntimeShutdownProcessTranscript() {
@@ -886,6 +883,22 @@ void RuntimeShutdownProcessTranscript() {
 }
 
 namespace {
+
+// Keeps the window alive while the game thread is busy (the mods' SD card build): at most ~30 presents a second, cheap
+// while nothing moves.
+void PresentWhileBusy() {
+    static std::chrono::steady_clock::time_point last{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::milliseconds(33)) {
+        return;
+    }
+    last = now;
+    UpdateAuroraAndProcessEvents();
+    if (g_auroraFrameActive.load(std::memory_order_acquire)) {
+        settings_overlay::Draw();
+        VI_HLE_PresentFrame(/*presentedXfb=*/false, /*paceToRetrace=*/false);
+    }
+}
 
 void DumpHostStackTrace() {
 #if defined(_WIN32)
@@ -1432,8 +1445,6 @@ int RuntimeMain(int argc, char** argv) {
             }
             for (const auto& [prop, env] : {std::pair{"debug.nsmbw.dethash", "NSMBW_DET_HASH"},
                                             std::pair{"debug.nsmbw.detdump", "NSMBW_DET_DUMP"},
-                                            std::pair{"debug.nsmbw.lobbytest", "NSMBW_LOBBY_TEST"},
-                                            std::pair{"debug.nsmbw.tsonly", "NSMBW_NET_TAILSCALE_ONLY"},
                                             std::pair{"debug.nsmbw.logfps", "NSMBW_LOG_FPS"},
                                             std::pair{"debug.nsmbw.patchreadback", "NSMBW_PATCH_READBACK"}}) {
                 if (const std::string value = property(prop); !value.empty()) {
@@ -1445,32 +1456,14 @@ int RuntimeMain(int argc, char** argv) {
             if (!script.empty()) {
                 setenv("NSMBW_INPUT_SCRIPT", script.c_str(), 1);
             }
-            if (const std::string session = property("debug.nsmbw.sscript"); !session.empty()) {
-                setenv("NSMBW_SESSION_SCRIPT", session.c_str(), 1);
-            }
         }
 #endif
         if (const char* deterministic = std::getenv("NSMBW_DETERMINISTIC");
             deterministic != nullptr && std::string(deterministic) == "1") {
             DetClock::Enable();
         }
-        // Network play: the session settings turn deterministic mode on and feed every frame's
-        // input from all players (netplay_session.h).
-        // A restart out of a LAN room lands here: the session file names the players, and the NAND
-        // switches to the session's copy of the host's save before anything reads it.
-#if !MKW_BRAWL_ONLINE_CORE  // Brawl Online's build: online play is Brawl Online's core, never this netplay
-        {
-            NetplaySession::Config netplay;
-            if (NetplayStart::TakePendingSession(netplay)) {
-                NetplaySession::Start(netplay);
-            } else if (NetplaySession::LoadConfigFromEnvironment(netplay)) {
-                NetplaySession::Start(netplay);
-            }
-            NetplaySession::SetStallHandler(&NetplayUi::OnSessionStall);
-        }
-#endif
         // A big mod's SD card takes minutes to build when the game first asks for it: keep the window alive and show
-        // how far the build is on the title card, as a network stall does (issue #2: "Not responding").
+        // how far the build is on the title card (issue #2: "Not responding").
         SdCard::SetProgressHandler([](uint64_t done, uint64_t total) {
             static std::chrono::steady_clock::time_point last{};
             const auto now = std::chrono::steady_clock::now();
@@ -1481,7 +1474,7 @@ int RuntimeMain(int argc, char** argv) {
                           done / 1073741824.0, total / 1073741824.0);
             settings_overlay::SetBusyProgress(done < total ? label : nullptr,
                                               total ? static_cast<float>(static_cast<double>(done) / total) : 1.0f);
-            NetplayUi::OnSessionStall();
+            PresentWhileBusy();
         });
         if (RuntimeConfigFile::DiscordPresenceEnabled()) {
             DiscordPresence::Initialize(RuntimeConfigFile::DiscordClientId(), "Super Smash Bros. Brawl");

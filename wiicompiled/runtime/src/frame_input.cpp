@@ -15,7 +15,6 @@ namespace FrameInput {
 namespace {
 
 Frame g_frame{};
-Source g_source = nullptr;
 
 bool IsKpad(WiiRemoteInput::Kind kind) {
     return kind == WiiRemoteInput::Kind::Remote || kind == WiiRemoteInput::Kind::RemoteWithNunchuk ||
@@ -75,18 +74,13 @@ bool PeekLocal(GcPad* pads) {
     return true;
 }
 
-void Latch(uint32_t retraceCount) {
-    if (g_source != nullptr) {
-        g_source(retraceCount, g_frame);
-    } else {
-        g_frame = SampleLocal();
-        // Brawl Online's core takes these reads as Dolphin's SI reads (in a rollback's re-run: the ones before it).
-        BrawlOnlineCore::HostPadsRead(&g_frame);
-    }
+void Latch(uint32_t /*retraceCount*/) {
+    g_frame = SampleLocal();
+    // Brawl Online's core takes these reads as Dolphin's SI reads (in a rollback's re-run: the ones before it).
+    BrawlOnlineCore::HostPadsRead(&g_frame);
 }
 
 void Relatch() {
-    if (g_source != nullptr) return;
     PAD_HLE_PumpHostEvents();  // the keyboard as it is now, not at the last present
     GcPad pads[4]{};
     if (!PeekLocal(pads)) return;
@@ -97,10 +91,6 @@ void Relatch() {
 const Remote& Get(uint32_t chan) {
     static const Remote kNone{};
     return chan < g_frame.size() ? g_frame[chan] : kNone;
-}
-
-void SetSource(Source source) {
-    g_source = source;
 }
 
 } // namespace FrameInput

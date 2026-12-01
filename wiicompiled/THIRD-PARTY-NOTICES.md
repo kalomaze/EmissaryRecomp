@@ -22,9 +22,6 @@ Aurora itself vendors:
 - **magic_enum** 0.7.2 - MIT, Copyright (c) 2019-2021 Daniil Goncharov.
   `aurora-main/include/magic_enum.hpp`.
   Source: <https://github.com/Neargye/magic_enum>
-- **libogc-derived SRAM structures** - zlib-style license, Copyright (c) Michael Wiedenbauer
-  (shagkur) and Dave Murphy (WinterMute). `aurora-main/lib/card/SRAM.hpp`.
-  Source: <https://github.com/devkitPro/libogc>
 
 ### Dolphin Emulator data files - GPL-2.0-or-later
 

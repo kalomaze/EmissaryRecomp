@@ -80,29 +80,3 @@ if (AURORA_ENABLE_GX)
     set_tests_properties(gx_readback_tests PROPERTIES TIMEOUT 90)
   endif ()
 endif () # AURORA_ENABLE_GX
-
-# DVD API tests
-if (TARGET aurora::dvd)
-  add_executable(dvd_tests test_dvd.cpp)
-  target_link_libraries(dvd_tests PRIVATE aurora::dvd gtest gtest_main)
-
-  # Pass disc image path as a compile definition if provided
-  if (DEFINED DVD_TEST_IMAGE AND EXISTS "${DVD_TEST_IMAGE}")
-    target_compile_definitions(dvd_tests PRIVATE DVD_TEST_IMAGE="${DVD_TEST_IMAGE}")
-  endif ()
-
-  gtest_discover_tests(dvd_tests)
-endif ()
-
-add_executable(os_alloc_tests
-  os_alloc_test.cpp
-  os_test_globals.cpp
-  ../lib/dolphin/os/OSAlloc.cpp
-  ../lib/logging.cpp
-)
-target_include_directories(os_alloc_tests PRIVATE
-  ../include
-)
-target_compile_definitions(os_alloc_tests PRIVATE AURORA TARGET_PC)
-target_link_libraries(os_alloc_tests PRIVATE gtest gtest_main fmt::fmt)
-gtest_discover_tests(os_alloc_tests)

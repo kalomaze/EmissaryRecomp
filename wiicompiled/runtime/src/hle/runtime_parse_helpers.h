@@ -14,8 +14,7 @@
 namespace RuntimeHle {
 
 // An IOS ioctlv descriptor as it is laid out in guest memory: two big-endian
-// words (address, size) per entry, 8 bytes apart. Shared by the /dev/net and
-// /dev/isfs device layers, which previously each declared their own copy.
+// words (address, size) per entry, 8 bytes apart.
 struct IoVector {
     uint32_t address = 0;
     uint32_t size = 0;
