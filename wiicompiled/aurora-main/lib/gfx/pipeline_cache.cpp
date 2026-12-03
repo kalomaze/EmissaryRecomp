@@ -823,7 +823,8 @@ bool try_pipeline(PipelineRef ref, gpu::GraphicsPipeline& pipeline) {
 static bool wait_pipeline_impl(PipelineRef ref, gpu::GraphicsPipeline& pipeline, bool fatalIfMissing,
                                bool persistentPass) {
   std::unique_lock lock{g_pipelineMutex};
-  if (!g_pipelines.contains(ref) && g_pendingPipelines.contains(ref)) {
+  auto it = g_pipelines.find(ref);
+  if (it == g_pipelines.end() && g_pendingPipelines.contains(ref)) {
     ZoneScopedN("wait_pipeline");
     const auto finished = [ref] {
       return g_pipelines.contains(ref) || !g_pendingPipelines.contains(ref) || g_pipelineThreadEnd;
@@ -836,8 +837,8 @@ static bool wait_pipeline_impl(PipelineRef ref, gpu::GraphicsPipeline& pipeline,
       // permanently. Only a pass marked requireReadyPipelines takes this path.
     }
     g_pipelineCv.wait(lock, finished);
+    it = g_pipelines.find(ref);
   }
-  const auto it = g_pipelines.find(ref);
   if (it == g_pipelines.end()) {
     lock.unlock();
     if (fatalIfMissing) {

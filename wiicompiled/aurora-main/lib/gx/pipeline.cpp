@@ -70,8 +70,21 @@ void clear_shader_module_cache() {
 
 void render(const DrawData& data, const gfx::PassContext& ctx, DrawEncodeState& state,
             bool requireReadyPipeline, const gfx::Range* uniformRangeOverride) {
-  if (!gfx::bind_pipeline(data.pipeline, ctx, state.currentPipeline, requireReadyPipeline)) {
-    return;
+  if (data.pipeline != state.currentPipeline) {
+    auto& slot = state.pipelineCache[data.pipeline & (state.pipelineCache.size() - 1)];
+    SDL_GPUGraphicsPipeline* handle = nullptr;
+    if (slot.ref == data.pipeline) LIKELY {
+      handle = slot.handle;
+    } else {
+      handle = gfx::resolve_pipeline_handle(data.pipeline, requireReadyPipeline);
+      if (handle == nullptr) {
+        return;
+      }
+      slot.ref = data.pipeline;
+      slot.handle = handle;
+    }
+    SDL_BindGPUGraphicsPipeline(ctx.pass, handle);
+    state.currentPipeline = data.pipeline;
   }
 
   // An interpolated presentation slot re-encodes the identical draw with only this range replaced; overriding here avoids copying the whole DrawData per draw per slot.
@@ -84,8 +97,9 @@ void render(const DrawData& data, const gfx::PassContext& ctx, DrawEncodeState& 
     SDL_BindGPUFragmentSamplers(ctx.pass, 0, textures.raw.data(), textures.count);
     state.boundTextureBindGroup = data.bindGroups.resolvedTextureBindGroup;
   }
-  if (data.dstAlpha != UINT32_MAX) {
+  if (data.dstAlpha != UINT32_MAX && data.dstAlpha != state.boundDstAlpha) {
     SDL_SetGPUBlendConstants(ctx.pass, SDL_FColor{0.f, 0.f, 0.f, static_cast<float>(data.dstAlpha) / 255.f});
+    state.boundDstAlpha = data.dstAlpha;
   }
   if (!state.indexBufferBound) {
     // Bound once for the pass; draws select their range with firstIndex below.

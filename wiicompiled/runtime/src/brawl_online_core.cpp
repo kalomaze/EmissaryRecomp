@@ -59,6 +59,7 @@ void PAD_HLE_PumpHostEvents();  // hle/input/pad.cpp: SDL's keyboard and control
 extern std::atomic_bool g_auroraFrameActive;
 extern "C" void aurora_gx_present_last_display_copy();
 extern "C" void aurora_gx_sync();  // aurora.cpp: wait for Aurora's GX thread
+extern "C" void GX_HLE_FlushDirectFifo();  // gx_fifo.cpp: submit buffered direct guest FIFO bytes
 
 namespace {
 
@@ -172,6 +173,7 @@ void SnapshotRestore(int key) {
     // every frame (the rollback benchmark's sync test) had the worker walk display lists of garbage length.
     // The store's own part of the restore goes first, while the GX thread may still be busy.
     s.store->PrepareRestore(key, s.anchor);
+    GX_HLE_FlushDirectFifo();
     aurora_gx_sync();
     BrawlDirtyMemory::MarksRestoring(s.markSequences.at(key));
     // the code caches compare what the restore wrote once it is done, also when it throws (MarksRestoring's contract)

@@ -124,7 +124,7 @@ void run(gpu::Encoder& enc, const ConvRequest& req) {
   const SDL_GPUColorTargetInfo colorTarget{
       .texture = req.dst->texture->handle,
       .clear_color = {0.f, 0.f, 0.f, 0.f},
-      .load_op = SDL_GPU_LOADOP_CLEAR,
+      .load_op = SDL_GPU_LOADOP_DONT_CARE,
       .store_op = SDL_GPU_STOREOP_STORE,
   };
   SDL_GPURenderPass* pass = enc.begin_render_pass(&colorTarget, 1, nullptr);

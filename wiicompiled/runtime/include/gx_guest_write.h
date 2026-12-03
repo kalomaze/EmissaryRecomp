@@ -64,9 +64,12 @@ inline constexpr uint64_t kUntracked = ~0ull;
 inline constexpr uint32_t kTrackedPageShift = 12;
 inline constexpr size_t kTrackedPageCount = static_cast<size_t>(kTrackedSpan >> kTrackedPageShift);
 inline std::array<std::atomic<uint64_t>, (kTrackedPageCount + 63) / 64> g_trackedPages{};
+// Subset of g_trackedPages covering cached textures and TLUTs (GenerationForRange only, not display lists).
+inline std::array<std::atomic<uint64_t>, (kTrackedPageCount + 63) / 64> g_texTrackedPages{};
 
 // [start, end): canonical, start < end <= kTrackedSpan. Pages already marked cost a load per 64.
-inline void MarkTrackedPages(uint64_t start, uint64_t end) noexcept {
+inline void MarkPageBitmap(std::array<std::atomic<uint64_t>, (kTrackedPageCount + 63) / 64>& bitmap,
+                           uint64_t start, uint64_t end) noexcept {
     const size_t first = static_cast<size_t>(start >> kTrackedPageShift);
     const size_t last = static_cast<size_t>((end - 1) >> kTrackedPageShift);
     const size_t lastWord = last >> 6;
@@ -75,11 +78,42 @@ inline void MarkTrackedPages(uint64_t start, uint64_t end) noexcept {
         if (w == lastWord) {
             mask &= ~0ull >> (63 - (last & 63));
         }
-        if ((g_trackedPages[w].load(std::memory_order_relaxed) & mask) != mask) {
-            g_trackedPages[w].fetch_or(mask, std::memory_order_relaxed);
+        if ((bitmap[w].load(std::memory_order_relaxed) & mask) != mask) {
+            bitmap[w].fetch_or(mask, std::memory_order_relaxed);
         }
         if (w == lastWord) {
             return;
+        }
+    }
+}
+
+inline void MarkTrackedPages(uint64_t start, uint64_t end) noexcept {
+    MarkPageBitmap(g_trackedPages, start, end);
+}
+
+inline bool AnyPageInBitmap(const std::array<std::atomic<uint64_t>, (kTrackedPageCount + 63) / 64>& bitmap,
+                            uint32_t addr, uint32_t size) noexcept {
+    if (size == 0) {
+        return false;
+    }
+    const uint64_t start = static_cast<uint64_t>(CanonicalizeGxMainRamAddress(addr));
+    if (start >= kTrackedSpan) {
+        return false;
+    }
+    const uint64_t end = start + static_cast<uint64_t>(size);
+    const size_t first = static_cast<size_t>(start >> kTrackedPageShift);
+    const size_t last = static_cast<size_t>(((end < kTrackedSpan ? end : kTrackedSpan) - 1) >> kTrackedPageShift);
+    const size_t lastWord = last >> 6;
+    uint64_t mask = ~0ull << (first & 63);
+    for (size_t w = first >> 6;; ++w, mask = ~0ull) {
+        if (w == lastWord) {
+            mask &= ~0ull >> (63 - (last & 63));
+        }
+        if ((bitmap[w].load(std::memory_order_relaxed) & mask) != 0) {
+            return true;
+        }
+        if (w == lastWord) {
+            return false;
         }
     }
 }
@@ -99,29 +133,12 @@ inline void NoteTrackedRange(uint32_t addr, uint32_t size) noexcept {
 
 // Whether NotifyWrite(addr, size) could bump a counter some consumer depends on: a marked page among those it bumps.
 inline bool AnyTracked(uint32_t addr, uint32_t size) noexcept {
-    if (size == 0) {
-        return false;
-    }
-    const uint64_t start = static_cast<uint64_t>(CanonicalizeGxMainRamAddress(addr));
-    if (start >= kTrackedSpan) {
-        return false;  // NotifyWrite bumps nothing there
-    }
-    const uint64_t end = start + static_cast<uint64_t>(size);
-    const size_t first = static_cast<size_t>(start >> kTrackedPageShift);
-    const size_t last = static_cast<size_t>(((end < kTrackedSpan ? end : kTrackedSpan) - 1) >> kTrackedPageShift);
-    const size_t lastWord = last >> 6;
-    uint64_t mask = ~0ull << (first & 63);
-    for (size_t w = first >> 6;; ++w, mask = ~0ull) {
-        if (w == lastWord) {
-            mask &= ~0ull >> (63 - (last & 63));
-        }
-        if ((g_trackedPages[w].load(std::memory_order_relaxed) & mask) != 0) {
-            return true;
-        }
-        if (w == lastWord) {
-            return false;
-        }
-    }
+    return AnyPageInBitmap(g_trackedPages, addr, size);
+}
+
+// Whether [addr, addr + size) overlaps any 4 KiB page cached as a texture or TLUT by Aurora.
+inline bool AnyTexTracked(uint32_t addr, uint32_t size) noexcept {
+    return AnyPageInBitmap(g_texTrackedPages, addr, size);
 }
 
 // Shared (not thread_local) because notifications come from the OS HLE and from
@@ -146,6 +163,7 @@ inline uint64_t GenerationForRange(uint32_t addr, uint32_t nbytes) noexcept {
         return kUntracked;
     }
     MarkTrackedPages(start, end);  // before the counters are read
+    MarkPageBitmap(g_texTrackedPages, start, end);
     const size_t firstGranule = static_cast<size_t>(start >> kGranuleShift);
     const size_t lastGranule = static_cast<size_t>((end - 1) >> kGranuleShift);
     uint64_t folded = 0;

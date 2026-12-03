@@ -29,7 +29,7 @@
 #include <cstdlib>
 #include <vector>
 
-void NoteDrawDumpScene(const std::string& scene);  // gx_vertex.cpp: scene-relative drawdump.txt
+void NoteDrawDumpScene(const std::string& scene);  // gx_utils.cpp: scene-relative drawdump.txt
 void NoteSceneForCaptures(const std::string& scene);  // vi.cpp: scene-relative shots.txt
 void G3dNativeNoteScene();  // hle/g3d_native.cpp: drops the native g3d path's per-scene caches
 uint32_t SpmPresentedFrames();                     // vi.cpp

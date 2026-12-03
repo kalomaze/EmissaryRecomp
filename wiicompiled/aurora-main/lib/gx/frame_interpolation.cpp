@@ -1102,6 +1102,11 @@ void begin_frame_interpolation() noexcept {
 }
 
 void finalize_frame_interpolation() noexcept {
+  if (frame_interpolation_fps() == 0 && s_previousFrameTransforms.empty() && s_currentFrameTransforms.empty() &&
+      s_pendingUniformInterpolations.empty()) {
+    s_hasInterpolatedFrame.store(false, std::memory_order_release);
+    return;
+  }
   const auto sealStart = std::chrono::steady_clock::now();
   struct SealTimer {
     std::chrono::steady_clock::time_point start;

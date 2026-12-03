@@ -42,7 +42,8 @@ struct DebugFrameData {
 };
 DebugFrameData g_debugFrame;
 
-constexpr uint64_t StagingBufferSize = UniformBufferSize + VertexBufferSize + IndexBufferSize + StorageBufferSize +
+// Uniform data lives in g_uniformArenas (CPU memory pushed via SDL_PushGPU*UniformData), not in g_stagingBuffers.
+constexpr uint64_t StagingBufferSize = VertexBufferSize + IndexBufferSize + StorageBufferSize +
                                        (UseTextureBuffer ? TextureUploadSize : 0);
 
 struct ShaderDrawCommand {
@@ -76,6 +77,18 @@ void aurora_set_guest_write_hooks(AuroraGuestWriteGenerationCallback generation,
                                   AuroraGuestWriteNotifyCallback notify) {
   aurora::g_guestWriteGenerationHook = generation;
   aurora::g_guestWriteNotifyHook = notify;
+}
+
+void aurora_set_guest_fine_write_hook(AuroraGuestWriteGenerationCallback fineGeneration) {
+  aurora::g_guestFineWriteGenerationHook = fineGeneration;
+}
+
+void aurora_set_guest_ram_banks(const void* mem1Host, uint32_t mem1Size,
+                                const void* mem2Host, uint32_t mem2Size) {
+  aurora::g_guestMem1Host = static_cast<const uint8_t*>(mem1Host);
+  aurora::g_guestMem1Size = mem1Size;
+  aurora::g_guestMem2Host = static_cast<const uint8_t*>(mem2Host);
+  aurora::g_guestMem2Size = mem2Size;
 }
 
 namespace aurora::gfx {
@@ -195,6 +208,7 @@ struct RenderPass {
   CommandList commands;
   bool clearColor = true;
   bool clearDepth = true;
+  bool hasDraws = false;
   // The resolve destination outlives the frame with no re-issue path (one-shot
   // bake), so this pass may not drop draws even in skip-unready-pipelines mode.
   bool requireReadyPipelines = false;
@@ -504,6 +518,9 @@ gx::DrawData* get_last_draw_command() {
 }
 
 static void push_draw_command(ShaderDrawCommand data) {
+  if (has_current_render_pass()) LIKELY {
+    g_renderPasses[g_currentRenderPass].hasDraws = true;
+  }
   push_command(CommandType::Draw, Command::Data{.draw = data});
   ++g_drawCallCount;
 }
@@ -649,8 +666,9 @@ void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool cl
   prevPass.resolveNeedsConversion = samplingPlan.needsConversion;
   prevPass.resolveNeedsShaderSampling = samplingPlan.needsShaderSampling;
   prevPass.resolveLinearSampling = samplingPlan.usesLinearSampling;
-  prevPass.snapshotColorResolveSource =
-      !gx::is_depth_format(resolveFormat) && (clearColor || clearAlpha || clearDepth);
+  // Under SDL_GPU, pass i ends before resolve copies execute and before pass i+1 begins/clears, so
+  // sampling/copying directly from copySourceTexture has no hazard and avoids a redundant full-res EFB copy.
+  prevPass.snapshotColorResolveSource = false;
   Vec4<float> uniformSourceRect = sourceRect;
   float srcW = static_cast<float>(prevPass.targetSize.width);
   float srcH = static_cast<float>(prevPass.targetSize.height);
@@ -788,6 +806,9 @@ uint32_t get_sample_count() noexcept {
   return g_renderPasses[g_currentRenderPass].msaaSamples;
 }
 
+static uint32_t g_bindGroupCacheEpoch = 1;
+uint32_t bind_group_cache_epoch() noexcept { return g_bindGroupCacheEpoch; }
+
 void clear_caches() noexcept {
   g_offscreenCache.clear();
   // Retire rather than free; see g_retiredBindGroups.
@@ -796,6 +817,7 @@ void clear_caches() noexcept {
     g_retiredBindGroups.emplace_back(std::move(entry.second));
   }
   g_cachedBindGroups.clear();
+  ++g_bindGroupCacheEpoch;
 }
 
 static OffscreenCacheEntry get_offscreen_textures(uint32_t width, uint32_t height) {
@@ -1087,6 +1109,7 @@ void abort_frame() noexcept {
   ++gx::g_arrayUploadEpoch;  // staging rotated: earlier array uploads are gone
   for (auto& array : gx::g_gxState.arrays) {
     array.cachedRange = {};
+    array.uploadedSize = 0;
   }
   gpu::clear_present_source_override();
   end_pipeline_frame();
@@ -1102,7 +1125,6 @@ static void end_batch_impl(gpu::Encoder& cmd, bool advanceFrame) {
     // interpolation tasks pointing into it would dangle. Tie the clear to the rotation itself.
     gx::drop_pending_frame_interpolation_uniforms();
   }
-  g_uniforms.append_zeroes(gx::MaxUniformSize); // Pad the end of the buffer
   const auto used = staging_usage();
   for (unsigned i = 0; i < used.size(); ++i) g_stagingHighWater[i] = std::max(g_stagingHighWater[i], used[i]);
   uint64_t bufferOffset = 0;
@@ -1151,6 +1173,7 @@ static void end_batch_impl(gpu::Encoder& cmd, bool advanceFrame) {
   ++gx::g_arrayUploadEpoch;  // staging rotated: earlier array uploads are gone
   for (auto& array : gx::g_gxState.arrays) {
     array.cachedRange = {};
+    array.uploadedSize = 0;
   }
   end_pipeline_frame();
   if (advanceFrame) {
@@ -1249,6 +1272,7 @@ void expire_bind_group_cache() noexcept {
   }
 }
 
+#ifdef AURORA_GFX_DEBUG_GROUPS
 // Debug labels for the render passes. Formatting them per pass per slot costs a heap-allocating
 // fmt::format for a name nothing reads outside a capture.
 static const char* render_pass_label(u32 index) noexcept {
@@ -1260,6 +1284,7 @@ static const char* render_pass_label(u32 index) noexcept {
   };
   return index < kRenderPassLabels.size() ? kRenderPassLabels[index] : "Render pass";
 }
+#endif
 
 static void render_pass_impl(const PassContext& ctx, const std::vector<RenderPass>& passes, u32 idx,
                              int32_t interpolatedFrame, DebugFrameData& debugFrame);
@@ -1286,6 +1311,7 @@ static void render_impl(std::vector<RenderPass>& renderPasses, gpu::Encoder& cmd
       }
     }
   }
+  bool msaaColorDirty = false;
   for (u32 i = 0; i < renderPasses.size(); ++i) {
     const auto& passInfo = renderPasses[i];
     if (encodeTextureBakes) {
@@ -1293,51 +1319,69 @@ static void render_impl(std::vector<RenderPass>& renderPasses, gpu::Encoder& cmd
         tex_palette_conv::run(cmd, conv);
       }
     }
-    const bool hasRenderWork = passInfo.clearColor || passInfo.clearDepth || !passInfo.commands.empty();
-    if (i == renderPasses.size() - 1) {
+    const bool isLastPass = i == renderPasses.size() - 1;
+    const bool hasRenderWork = passInfo.clearColor || passInfo.clearDepth || passInfo.hasDraws;
+    const bool needsColorResolve =
+        passInfo.resolveView != nullptr &&
+        (isLastPass || (passInfo.resolveTarget && !gx::is_depth_format(passInfo.resolveFormat)));
+    const bool openRenderPass = hasRenderWork || (needsColorResolve && msaaColorDirty);
+    if (isLastPass) {
       ASSERT(!passInfo.resolveTarget, "Final render pass must not have resolve target");
-    } else if (!(passInfo.resolveTarget && encodeTextureBakes) && !hasRenderWork) {
+    } else if (!(passInfo.resolveTarget && encodeTextureBakes) && !openRenderPass) {
       // Skip only empty intermediate passes: offscreen and scratch passes with resolves still have to
       // run for later samplers, and on a replay slot a resolve-only pass has nothing to encode.
       continue;
     }
 
-    const SDL_GPUColorTargetInfo colorTarget{
-        .texture = passInfo.colorView->handle,
-        .clear_color =
-            SDL_FColor{
-                .r = passInfo.clearColorValue.x(),
-                .g = passInfo.clearColorValue.y(),
-                .b = passInfo.clearColorValue.z(),
-                .a = passInfo.clearColorValue.w(),
-            },
-        .load_op = passInfo.clearColor ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD,
-        .store_op = passInfo.resolveView ? SDL_GPU_STOREOP_RESOLVE_AND_STORE : SDL_GPU_STOREOP_STORE,
-        .resolve_texture = passInfo.resolveView ? passInfo.resolveView->handle : nullptr,
-    };
-    const SDL_GPUDepthStencilTargetInfo depthTarget{
-        .texture = passInfo.depthView->handle,
-        .clear_depth = passInfo.clearDepthValue,
-        .load_op = passInfo.clearDepth ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD,
-        .store_op = SDL_GPU_STOREOP_STORE,
-        .stencil_load_op = SDL_GPU_LOADOP_DONT_CARE,
-        .stencil_store_op = SDL_GPU_STOREOP_DONT_CARE,
-    };
+    if (openRenderPass) {
+      const SDL_GPUColorTargetInfo colorTarget{
+          .texture = passInfo.colorView->handle,
+          .clear_color =
+              SDL_FColor{
+                  .r = passInfo.clearColorValue.x(),
+                  .g = passInfo.clearColorValue.y(),
+                  .b = passInfo.clearColorValue.z(),
+                  .a = passInfo.clearColorValue.w(),
+              },
+          .load_op = passInfo.clearColor ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD,
+          .store_op = needsColorResolve ? SDL_GPU_STOREOP_RESOLVE_AND_STORE : SDL_GPU_STOREOP_STORE,
+          .resolve_texture = needsColorResolve ? passInfo.resolveView->handle : nullptr,
+      };
+      const SDL_GPUDepthStencilTargetInfo depthTarget{
+          .texture = passInfo.depthView->handle,
+          .clear_depth = passInfo.clearDepthValue,
+          .load_op = passInfo.clearDepth ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD,
+          .store_op = SDL_GPU_STOREOP_STORE,
+          .stencil_load_op = SDL_GPU_LOADOP_DONT_CARE,
+          .stencil_store_op = SDL_GPU_STOREOP_DONT_CARE,
+      };
 
-    SDL_PushGPUDebugGroup(cmd.cmd(), render_pass_label(i));
-    SDL_GPURenderPass* pass = cmd.begin_render_pass(&colorTarget, 1, &depthTarget);
-    const PassContext ctx{
-        .cmd = cmd.cmd(),
-        .pass = pass,
-        .uniforms = uniforms,
-        .targetWidth = passInfo.targetSize.width,
-        .targetHeight = passInfo.targetSize.height,
-    };
-    render_pass_impl(ctx, renderPasses, i, interpolatedFrame, debugFrame);
-    SDL_EndGPURenderPass(pass);
-    SDL_PopGPUDebugGroup(cmd.cmd());
+#ifdef AURORA_GFX_DEBUG_GROUPS
+      SDL_PushGPUDebugGroup(cmd.cmd(), render_pass_label(i));
+#endif
+      SDL_GPURenderPass* pass = cmd.begin_render_pass(&colorTarget, 1, &depthTarget);
+      if (passInfo.hasDraws) {
+        const PassContext ctx{
+            .cmd = cmd.cmd(),
+            .pass = pass,
+            .uniforms = uniforms,
+            .targetWidth = passInfo.targetSize.width,
+            .targetHeight = passInfo.targetSize.height,
+        };
+        render_pass_impl(ctx, renderPasses, i, interpolatedFrame, debugFrame);
+      }
+      SDL_EndGPURenderPass(pass);
+#ifdef AURORA_GFX_DEBUG_GROUPS
+      SDL_PopGPUDebugGroup(cmd.cmd());
+#endif
+      if (needsColorResolve) {
+        msaaColorDirty = false;
+      } else if (passInfo.resolveView != nullptr && (passInfo.clearColor || passInfo.hasDraws)) {
+        msaaColorDirty = true;
+      }
+    }
 
-    if (finalize && i == renderPasses.size() - 1) {
+    if (finalize && isLastPass) {
       depth_peek::encode_frame_snapshot(cmd, passInfo.copySourceDepthView, passInfo.msaaSamples, depthMapping);
     }
 
@@ -1545,6 +1589,7 @@ static void render_pass_impl(const PassContext& ctx, const std::vector<RenderPas
       } break;
       case ShaderType::Clear:
         clear::render(draw.clear, ctx, encodeState.currentPipeline);
+        encodeState.boundDstAlpha = UINT32_MAX;
         break;
       }
     } break;
@@ -1563,10 +1608,7 @@ static void render_pass_impl(const PassContext& ctx, const std::vector<RenderPas
 #endif
 }
 
-bool bind_pipeline(PipelineRef ref, const PassContext& ctx, PipelineRef& currentPipeline, bool requireReady) {
-  if (ref == currentPipeline) {
-    return true;
-  }
+SDL_GPUGraphicsPipeline* resolve_pipeline_handle(PipelineRef ref, bool requireReady) {
   gpu::GraphicsPipeline pipeline;
   bool pipelineReady;
   if (!skip_unready_pipelines()) {
@@ -1579,9 +1621,20 @@ bool bind_pipeline(PipelineRef ref, const PassContext& ctx, PipelineRef& current
     pipelineReady = try_pipeline(ref, pipeline);
   }
   if (!pipelineReady || !pipeline) {
+    return nullptr;
+  }
+  return pipeline->handle;
+}
+
+bool bind_pipeline(PipelineRef ref, const PassContext& ctx, PipelineRef& currentPipeline, bool requireReady) {
+  if (ref == currentPipeline) {
+    return true;
+  }
+  SDL_GPUGraphicsPipeline* handle = resolve_pipeline_handle(ref, requireReady);
+  if (handle == nullptr) {
     return false;
   }
-  SDL_BindGPUGraphicsPipeline(ctx.pass, pipeline->handle);
+  SDL_BindGPUGraphicsPipeline(ctx.pass, handle);
   currentPipeline = ref;
   return true;
 }
@@ -1628,15 +1681,19 @@ static inline Range map(ByteBuffer& target, size_t length, size_t alignment) {
 }
 Range push_verts(const uint8_t* data, size_t length) { return push(g_verts, data, length, 0); }
 Range push_indices(const uint8_t* data, size_t length) { return push(g_indices, data, length, 0); }
-Range push_offset_indices(const uint16_t* src, size_t count, uint16_t offset) {
+Range push_offset_indices(const uint16_t* __restrict__ src, size_t count, uint16_t offset) {
   if (count == 0) return push(g_indices, nullptr, 0, 0);
   // push(g_indices, data, count * 2, 0) without the intermediate buffer: no alignment, so no padding.
   const size_t length = count * sizeof(uint16_t);
   const auto begin = g_indices.size();
   g_indices.append_uninitialized(length);
-  uint16_t* dst = reinterpret_cast<uint16_t*>(g_indices.data() + begin);
-  for (size_t i = 0; i < count; ++i) {
-    dst[i] = static_cast<uint16_t>(src[i] + offset);
+  uint16_t* __restrict__ dst = reinterpret_cast<uint16_t*>(g_indices.data() + begin);
+  if (offset == 0) {
+    std::memcpy(dst, src, length);
+  } else {
+    for (size_t i = 0; i < count; ++i) {
+      dst[i] = static_cast<uint16_t>(src[i] + offset);
+    }
   }
   return {static_cast<uint32_t>(begin), static_cast<uint32_t>(length)};
 }

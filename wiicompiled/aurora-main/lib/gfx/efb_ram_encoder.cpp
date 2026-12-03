@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <memory>
 
 namespace aurora::gfx::efb_ram {
 namespace {
@@ -76,27 +77,193 @@ bool describe(GXTexFmt format, Layout& layout, BlockInfo& block) noexcept {
   }
 }
 
-Pixel read_pixel(const uint8_t* pixels, uint32_t hostWidth, uint32_t hostHeight, uint32_t bytesPerRow,
-                 HostPixelOrder order, uint32_t guestX, uint32_t guestY, uint32_t guestWidth,
-                 uint32_t guestHeight) noexcept {
-  const uint32_t clampedGuestX = std::min(guestX, guestWidth - 1);
-  const uint32_t clampedGuestY = std::min(guestY, guestHeight - 1);
-  const uint64_t sampleXNumerator = (static_cast<uint64_t>(clampedGuestX) * 2 + 1) * hostWidth;
-  const uint64_t sampleYNumerator = (static_cast<uint64_t>(clampedGuestY) * 2 + 1) * hostHeight;
-  const uint32_t hostX =
-      std::min<uint32_t>(static_cast<uint32_t>(sampleXNumerator / (guestWidth * 2ull)), hostWidth - 1);
-  const uint32_t hostY =
-      std::min<uint32_t>(static_cast<uint32_t>(sampleYNumerator / (guestHeight * 2ull)), hostHeight - 1);
-  const auto* src = pixels + static_cast<size_t>(hostY) * bytesPerRow + static_cast<size_t>(hostX) * 4;
-  if (order == HostPixelOrder::BGRA) {
+template <HostPixelOrder Order>
+inline Pixel load_host_pixel(const uint8_t* src) noexcept {
+  if constexpr (Order == HostPixelOrder::BGRA) {
     return {src[2], src[1], src[0], src[3]};
+  } else {
+    return {src[0], src[1], src[2], src[3]};
   }
-  return {src[0], src[1], src[2], src[3]};
 }
 
 void write_be16(uint8_t*& dst, uint16_t value) noexcept {
   *dst++ = static_cast<uint8_t>(value >> 8);
   *dst++ = static_cast<uint8_t>(value);
+}
+
+template <HostPixelOrder Order>
+bool encode_order(uint8_t* dst, Layout layout, BlockInfo block, uint32_t guestWidth, uint32_t guestHeight,
+                  const uint8_t* hostPixels, uint32_t hostWidth, uint32_t hostHeight,
+                  uint32_t hostBytesPerRow) noexcept {
+  const uint32_t blocksX = (guestWidth + block.width - 1) / block.width;
+  const uint32_t blocksY = (guestHeight + block.height - 1) / block.height;
+  const uint32_t paddedW = blocksX * block.width;
+  const uint32_t paddedH = blocksY * block.height;
+  const bool oneToOne = (hostWidth == guestWidth && hostHeight == guestHeight);
+
+  // Precompute host byte-offsets per guest X and row pointers per guest Y once (O(W+H) instead of
+  // two 64-bit integer divisions per pixel).
+  std::array<uint32_t, 1024> stackHostX;
+  std::array<uint32_t, 1024> stackHostY;
+  std::unique_ptr<uint32_t[]> heapHostX;
+  std::unique_ptr<uint32_t[]> heapHostY;
+  uint32_t* hostXOff = stackHostX.data();
+  uint32_t* hostYRow = stackHostY.data();
+  if (paddedW > stackHostX.size()) {
+    heapHostX = std::make_unique_for_overwrite<uint32_t[]>(paddedW);
+    hostXOff = heapHostX.get();
+  }
+  if (paddedH > stackHostY.size()) {
+    heapHostY = std::make_unique_for_overwrite<uint32_t[]>(paddedH);
+    hostYRow = heapHostY.get();
+  }
+  if (oneToOne) {
+    for (uint32_t gx = 0; gx < paddedW; ++gx) {
+      hostXOff[gx] = std::min(gx, guestWidth - 1) * 4u;
+    }
+    for (uint32_t gy = 0; gy < paddedH; ++gy) {
+      hostYRow[gy] = std::min(gy, guestHeight - 1);
+    }
+  } else {
+    const uint64_t denomX = static_cast<uint64_t>(guestWidth) * 2ull;
+    const uint64_t denomY = static_cast<uint64_t>(guestHeight) * 2ull;
+    for (uint32_t gx = 0; gx < paddedW; ++gx) {
+      const uint32_t cgx = std::min(gx, guestWidth - 1);
+      const uint32_t hx = std::min<uint32_t>(
+          static_cast<uint32_t>(((static_cast<uint64_t>(cgx) * 2ull + 1ull) * hostWidth) / denomX), hostWidth - 1);
+      hostXOff[gx] = hx * 4u;
+    }
+    for (uint32_t gy = 0; gy < paddedH; ++gy) {
+      const uint32_t cgy = std::min(gy, guestHeight - 1);
+      hostYRow[gy] = std::min<uint32_t>(
+          static_cast<uint32_t>(((static_cast<uint64_t>(cgy) * 2ull + 1ull) * hostHeight) / denomY), hostHeight - 1);
+    }
+  }
+
+  switch (layout) {
+  case Layout::RGBA8:
+    for (uint32_t blockY = 0; blockY < blocksY; ++blockY) {
+      const uint8_t* rows[4] = {
+          hostPixels + static_cast<size_t>(hostYRow[blockY * 4 + 0]) * hostBytesPerRow,
+          hostPixels + static_cast<size_t>(hostYRow[blockY * 4 + 1]) * hostBytesPerRow,
+          hostPixels + static_cast<size_t>(hostYRow[blockY * 4 + 2]) * hostBytesPerRow,
+          hostPixels + static_cast<size_t>(hostYRow[blockY * 4 + 3]) * hostBytesPerRow,
+      };
+      for (uint32_t blockX = 0; blockX < blocksX; ++blockX) {
+        uint8_t* ar = dst + (static_cast<size_t>(blockY) * blocksX + blockX) * 64u;
+        uint8_t* gb = ar + 32;
+        const uint32_t* xOffs = hostXOff + blockX * 4u;
+        for (uint32_t y = 0; y < 4; ++y) {
+          const uint8_t* row = rows[y];
+          for (uint32_t x = 0; x < 4; ++x) {
+            const Pixel p = load_host_pixel<Order>(row + xOffs[x]);
+            *ar++ = p.a;
+            *ar++ = p.r;
+            *gb++ = p.g;
+            *gb++ = p.b;
+          }
+        }
+      }
+    }
+    return true;
+  case Layout::I4:
+    for (uint32_t blockY = 0; blockY < blocksY; ++blockY) {
+      for (uint32_t blockX = 0; blockX < blocksX; ++blockX) {
+        uint8_t* out = dst + (static_cast<size_t>(blockY) * blocksX + blockX) * 32u;
+        const uint32_t* xOffs = hostXOff + blockX * 8u;
+        for (uint32_t y = 0; y < 8; ++y) {
+          const uint8_t* row = hostPixels + static_cast<size_t>(hostYRow[blockY * 8 + y]) * hostBytesPerRow;
+          for (uint32_t x = 0; x < 8; x += 2) {
+            const Pixel first = load_host_pixel<Order>(row + xOffs[x]);
+            const Pixel second = load_host_pixel<Order>(row + xOffs[x + 1]);
+            *out++ = static_cast<uint8_t>((first.r & 0xf0) | (second.r >> 4));
+          }
+        }
+      }
+    }
+    return true;
+  case Layout::I8:
+    for (uint32_t blockY = 0; blockY < blocksY; ++blockY) {
+      for (uint32_t blockX = 0; blockX < blocksX; ++blockX) {
+        uint8_t* out = dst + (static_cast<size_t>(blockY) * blocksX + blockX) * 32u;
+        const uint32_t* xOffs = hostXOff + blockX * 8u;
+        for (uint32_t y = 0; y < 4; ++y) {
+          const uint8_t* row = hostPixels + static_cast<size_t>(hostYRow[blockY * 4 + y]) * hostBytesPerRow;
+          for (uint32_t x = 0; x < 8; ++x) {
+            *out++ = load_host_pixel<Order>(row + xOffs[x]).r;
+          }
+        }
+      }
+    }
+    return true;
+  case Layout::IA4:
+    for (uint32_t blockY = 0; blockY < blocksY; ++blockY) {
+      for (uint32_t blockX = 0; blockX < blocksX; ++blockX) {
+        uint8_t* out = dst + (static_cast<size_t>(blockY) * blocksX + blockX) * 32u;
+        const uint32_t* xOffs = hostXOff + blockX * 8u;
+        for (uint32_t y = 0; y < 4; ++y) {
+          const uint8_t* row = hostPixels + static_cast<size_t>(hostYRow[blockY * 4 + y]) * hostBytesPerRow;
+          for (uint32_t x = 0; x < 8; ++x) {
+            const Pixel p = load_host_pixel<Order>(row + xOffs[x]);
+            *out++ = static_cast<uint8_t>((p.a & 0xf0) | (p.r >> 4));
+          }
+        }
+      }
+    }
+    return true;
+  case Layout::IA8:
+    for (uint32_t blockY = 0; blockY < blocksY; ++blockY) {
+      for (uint32_t blockX = 0; blockX < blocksX; ++blockX) {
+        uint8_t* out = dst + (static_cast<size_t>(blockY) * blocksX + blockX) * 32u;
+        const uint32_t* xOffs = hostXOff + blockX * 4u;
+        for (uint32_t y = 0; y < 4; ++y) {
+          const uint8_t* row = hostPixels + static_cast<size_t>(hostYRow[blockY * 4 + y]) * hostBytesPerRow;
+          for (uint32_t x = 0; x < 4; ++x) {
+            const Pixel p = load_host_pixel<Order>(row + xOffs[x]);
+            *out++ = p.a;
+            *out++ = p.r;
+          }
+        }
+      }
+    }
+    return true;
+  case Layout::RGB565:
+    for (uint32_t blockY = 0; blockY < blocksY; ++blockY) {
+      for (uint32_t blockX = 0; blockX < blocksX; ++blockX) {
+        uint8_t* out = dst + (static_cast<size_t>(blockY) * blocksX + blockX) * 32u;
+        const uint32_t* xOffs = hostXOff + blockX * 4u;
+        for (uint32_t y = 0; y < 4; ++y) {
+          const uint8_t* row = hostPixels + static_cast<size_t>(hostYRow[blockY * 4 + y]) * hostBytesPerRow;
+          for (uint32_t x = 0; x < 4; ++x) {
+            const Pixel p = load_host_pixel<Order>(row + xOffs[x]);
+            const uint16_t packed = static_cast<uint16_t>(((p.r >> 3) << 11) | ((p.g >> 2) << 5) | (p.b >> 3));
+            write_be16(out, packed);
+          }
+        }
+      }
+    }
+    return true;
+  case Layout::RGB5A3:
+    for (uint32_t blockY = 0; blockY < blocksY; ++blockY) {
+      for (uint32_t blockX = 0; blockX < blocksX; ++blockX) {
+        uint8_t* out = dst + (static_cast<size_t>(blockY) * blocksX + blockX) * 32u;
+        const uint32_t* xOffs = hostXOff + blockX * 4u;
+        for (uint32_t y = 0; y < 4; ++y) {
+          const uint8_t* row = hostPixels + static_cast<size_t>(hostYRow[blockY * 4 + y]) * hostBytesPerRow;
+          for (uint32_t x = 0; x < 4; ++x) {
+            const Pixel p = load_host_pixel<Order>(row + xOffs[x]);
+            const uint16_t packed =
+                p.a >= 224
+                    ? static_cast<uint16_t>(0x8000 | ((p.r >> 3) << 10) | ((p.g >> 3) << 5) | (p.b >> 3))
+                    : static_cast<uint16_t>(((p.a >> 5) << 12) | ((p.r >> 4) << 8) | ((p.g >> 4) << 4) | (p.b >> 4));
+            write_be16(out, packed);
+          }
+        }
+      }
+    }
+    return true;
+  }
+  return false;
 }
 
 } // namespace
@@ -131,81 +298,12 @@ bool encode(void* dstValue, size_t dstSize, GXTexFmt format, uint32_t guestWidth
   }
 
   auto* dst = static_cast<uint8_t*>(dstValue);
-  std::memset(dst, 0, required);
-  const uint32_t blocksX = (guestWidth + block.width - 1) / block.width;
-  const uint32_t blocksY = (guestHeight + block.height - 1) / block.height;
-
-  for (uint32_t blockY = 0; blockY < blocksY; ++blockY) {
-    for (uint32_t blockX = 0; blockX < blocksX; ++blockX) {
-      uint8_t* blockDst = dst + (static_cast<size_t>(blockY) * blocksX + blockX) * block.bytes;
-      if (layout == Layout::RGBA8) {
-        uint8_t* ar = blockDst;
-        uint8_t* gb = blockDst + 32;
-        for (uint32_t y = 0; y < 4; ++y) {
-          for (uint32_t x = 0; x < 4; ++x) {
-            const Pixel pixel = read_pixel(hostPixels, hostWidth, hostHeight, hostBytesPerRow, order, blockX * 4 + x,
-                                           blockY * 4 + y, guestWidth, guestHeight);
-            *ar++ = pixel.a;
-            *ar++ = pixel.r;
-            *gb++ = pixel.g;
-            *gb++ = pixel.b;
-          }
-        }
-        continue;
-      }
-
-      uint8_t* out = blockDst;
-      for (uint32_t y = 0; y < block.height; ++y) {
-        if (layout == Layout::I4) {
-          for (uint32_t x = 0; x < block.width; x += 2) {
-            const Pixel first =
-                read_pixel(hostPixels, hostWidth, hostHeight, hostBytesPerRow, order, blockX * block.width + x,
-                           blockY * block.height + y, guestWidth, guestHeight);
-            const Pixel second =
-                read_pixel(hostPixels, hostWidth, hostHeight, hostBytesPerRow, order, blockX * block.width + x + 1,
-                           blockY * block.height + y, guestWidth, guestHeight);
-            *out++ = static_cast<uint8_t>((first.r & 0xf0) | (second.r >> 4));
-          }
-          continue;
-        }
-
-        for (uint32_t x = 0; x < block.width; ++x) {
-          const Pixel pixel = read_pixel(hostPixels, hostWidth, hostHeight, hostBytesPerRow, order,
-                                         blockX * block.width + x, blockY * block.height + y, guestWidth, guestHeight);
-          switch (layout) {
-          case Layout::I8:
-            *out++ = pixel.r;
-            break;
-          case Layout::IA4:
-            *out++ = static_cast<uint8_t>((pixel.a & 0xf0) | (pixel.r >> 4));
-            break;
-          case Layout::IA8:
-            *out++ = pixel.a;
-            *out++ = pixel.r;
-            break;
-          case Layout::RGB565: {
-            const uint16_t packed =
-                static_cast<uint16_t>(((pixel.r >> 3) << 11) | ((pixel.g >> 2) << 5) | (pixel.b >> 3));
-            write_be16(out, packed);
-            break;
-          }
-          case Layout::RGB5A3: {
-            const uint16_t packed =
-                pixel.a >= 224
-                    ? static_cast<uint16_t>(0x8000 | ((pixel.r >> 3) << 10) | ((pixel.g >> 3) << 5) | (pixel.b >> 3))
-                    : static_cast<uint16_t>(((pixel.a >> 5) << 12) | ((pixel.r >> 4) << 8) | ((pixel.g >> 4) << 4) |
-                                            (pixel.b >> 4));
-            write_be16(out, packed);
-            break;
-          }
-          default:
-            return false;
-          }
-        }
-      }
-    }
+  if (order == HostPixelOrder::BGRA) {
+    return encode_order<HostPixelOrder::BGRA>(dst, layout, block, guestWidth, guestHeight, hostPixels, hostWidth,
+                                              hostHeight, hostBytesPerRow);
   }
-  return true;
+  return encode_order<HostPixelOrder::RGBA>(dst, layout, block, guestWidth, guestHeight, hostPixels, hostWidth,
+                                            hostHeight, hostBytesPerRow);
 }
 
 } // namespace aurora::gfx::efb_ram

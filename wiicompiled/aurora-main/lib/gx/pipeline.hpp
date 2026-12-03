@@ -66,11 +66,20 @@ void clear_shader_module_cache();
 
 // Per-pass encoder state carried across the draws of one render pass, so the replay loop can elide calls that would re-bind what is already bound.
 struct DrawEncodeState {
+  struct PipelineSlot {
+    gfx::PipelineRef ref = UINTPTR_MAX;
+    SDL_GPUGraphicsPipeline* handle = nullptr;
+  };
   gfx::PipelineRef currentPipeline = UINTPTR_MAX;
   // The texture bindings currently bound to the fragment sampler slots.
   const gfx::TextureBindings* boundTextureBindGroup = nullptr;
+  // Last dstAlpha value pushed via SDL_SetGPUBlendConstants (UINT32_MAX = unknown/invalidated).
+  uint32_t boundDstAlpha = UINT32_MAX;
   // The pass-wide index buffer binding is established lazily by the first indexed draw; every draw then addresses it with firstIndex instead of a per-draw SetIndexBuffer.
   bool indexBufferBound = false;
+  // Per-pass direct-mapped cache of resolved SDL_GPUGraphicsPipeline* handles to avoid locking g_pipelineMutex
+  // and bumping shared_ptr refcounts on repeated pipeline switches.
+  std::array<PipelineSlot, 64> pipelineCache{};
 };
 
 void render(const DrawData& data, const gfx::PassContext& ctx, DrawEncodeState& state,

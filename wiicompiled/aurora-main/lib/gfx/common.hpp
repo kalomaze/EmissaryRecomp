@@ -50,13 +50,45 @@ static inline HashType hash_combine(HashType lhs, HashType rhs) {
 // generation before reading the bytes, so a racing write costs an extra digest, never a skipped one.
 inline constexpr uint64_t kGuestWriteUntracked = AURORA_GUEST_WRITE_UNTRACKED;
 inline AuroraGuestWriteGenerationCallback g_guestWriteGenerationHook = nullptr;
+inline AuroraGuestWriteGenerationCallback g_guestFineWriteGenerationHook = nullptr;
 inline AuroraGuestWriteNotifyCallback g_guestWriteNotifyHook = nullptr;
+inline const uint8_t* g_guestMem1Host = nullptr;
+inline uint32_t g_guestMem1Size = 0;
+inline const uint8_t* g_guestMem2Host = nullptr;
+inline uint32_t g_guestMem2Size = 0;
+
+struct GuestRamSlice {
+  const uint8_t* ptr = nullptr;
+  uint32_t remaining = 0;
+};
+
+inline GuestRamSlice resolve_guest_phys(uint32_t addr) noexcept {
+  // Mask PPC cached (0x80000000) / uncached (0xC0000000) bits to the 29-bit physical bus address.
+  const uint32_t phys = addr & 0x1FFFFFFFu;
+  if (phys < g_guestMem1Size && g_guestMem1Host != nullptr) {
+    return {g_guestMem1Host + phys, g_guestMem1Size - phys};
+  }
+  if (phys >= 0x10000000u) {
+    const uint32_t off = phys - 0x10000000u;
+    if (off < g_guestMem2Size && g_guestMem2Host != nullptr) {
+      return {g_guestMem2Host + off, g_guestMem2Size - off};
+    }
+  }
+  return {};
+}
 
 inline uint64_t guest_write_generation(const void* data, size_t size) noexcept {
   if (g_guestWriteGenerationHook == nullptr || data == nullptr || size == 0) {
     return kGuestWriteUntracked;
   }
   return g_guestWriteGenerationHook(data, size);
+}
+
+inline uint64_t guest_write_fine_generation(const void* data, size_t size) noexcept {
+  if (g_guestFineWriteGenerationHook == nullptr || data == nullptr || size == 0) {
+    return kGuestWriteUntracked;
+  }
+  return g_guestFineWriteGenerationHook(data, size);
 }
 
 inline void notify_guest_write(const void* data, size_t size) noexcept {
@@ -381,6 +413,7 @@ void end_offscreen();
 bool is_offscreen() noexcept;
 uint32_t get_sample_count() noexcept;
 void clear_caches() noexcept;
+uint32_t bind_group_cache_epoch() noexcept;
 
 namespace tex_palette_conv {
 struct ConvRequest;
@@ -435,6 +468,7 @@ PipelineRef pipeline_ref(const PipelineConfig& config);
 // `currentPipeline` is the caller's per-pass dedupe slot; as a file-static, two concurrent encoders
 // skipped each other's SetPipeline. `requireReady` refuses the skip-unready shortcut for bakes.
 bool bind_pipeline(PipelineRef ref, const PassContext& ctx, PipelineRef& currentPipeline, bool requireReady = false);
+SDL_GPUGraphicsPipeline* resolve_pipeline_handle(PipelineRef ref, bool requireReady = false);
 
 // Interns a set of texture bindings for the frame; the returned pointer stays valid while the frame that
 // recorded it is encoded (entries retire like the bind groups they replace).

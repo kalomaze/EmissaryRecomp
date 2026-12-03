@@ -3,40 +3,22 @@
 // fallback (MKW_NATIVE_HOOK in abi_bridge.h): a model or feature it does not handle runs the translated function.
 //
 // It is a port of the guest code (doldecomp/ogws g3d_draw.cpp, g3d_draw1mat1shp.cpp, g3d_state.cpp: nw4r g3d for
-// MDL0 rev 9, checked against Brawl's translated functions). It keeps nw4r's G3DState in guest memory, read and
-// written where the guest keeps it, so translated g3d code drawing before or after it sees exactly the state the
-// translated DrawResMdlDirectly would have left. It reaches the GX through the same HLE entry points the guest code
-// does, with the same arguments in the same order (GX FIFO bytes, GXCallDisplayList, the GX calls nw4r makes); the
-// rare, float-heavy loads (a fog change, texture-matrix animation) and the Z sort call the translated nw4r functions
-// themselves. Below that boundary it takes four shortcuts with the same effects: its GD bytes applied packet by
-// packet without the FIFO parser (GX_HLE_FIFO_WritePackets_G3D), its material lists without the display-list scan
-// cache's probe (GX__CallRegisterDisplayList_G3D), its shape lists from per-list records instead of that probe
-// (GX__CallShapeDisplayList_G3D), and its shapes' draws submitted to Aurora from a compiled form
-// (GXCallDisplayListCompiled: one vertex and one index push per shape, or per matrix group of a skinned shape,
-// instead of one per strip).
+// MDL0 rev 9, checked against Brawl's translated functions). It keeps nw4r's G3DState in guest memory and writes
+// raw Wii GX FIFO packets directly through GX_HLE_FIFO_WriteBurst (plus translated GX calls for texture/TLUT/
+// light/fog loads and Z sorting).
 //
-// G3D_NATIVE=1 draws natively; 2 verifies each native call against the translated one in the same frame (see
-// g3d_native.h) and draws with the translated one; unset or 0: off. G3D_NATIVE_FAST=0, G3D_NATIVE_SHAPE=0 and
-// G3D_NATIVE_COMPILED=0 turn the shortcuts off; G3D_NATIVE_ENVELOPE=0 declines models with skinned shapes.
-// G3D_NATIVE_MODELS=a,b limits it to models whose names contain a or b. G3D_NATIVE_LOG=1 logs each model once with
-// its verdict. The per-scene caches (compiled lists, shape-list records, model names) go on every scene change.
+// G3D_NATIVE=1 draws natively (default); 2 verifies each native call against the translated one in the same
+// frame; 0 turns it off. G3D_NATIVE_ENVELOPE=0 declines skinned shapes; G3D_NATIVE_MODELS=a,b filters by name;
+// G3D_NATIVE_LOG=1 logs each model once with its verdict.
 #include "abi_bridge.h"
 #include "g3d_native.h"
-#include "gx_guest_write.h"
 #include "memory.h"
 #include "runtime_log.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
-#include <condition_variable>
 #include <cstdint>
-#include <mutex>
-#include <thread>
-#if defined(__x86_64__)
-#include <x86intrin.h>
-#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -49,79 +31,7 @@
 
 extern "C" __attribute__((visibility("hidden"))) MkwNativeHookFn g_mkwNativeHook[4] = {};
 
-// GX HLE entry points (hle/gx): what the translated nw4r code reaches.
 extern "C" void GX_HLE_FIFO_WriteBurst(const uint8_t* data, uint32_t sizeBytes);
-extern "C" void GX__CallDisplayList_HLE(uint32_t listAddr, uint32_t nbytes);
-extern "C" void GX_HLE_SyncGuestProjection();  // gx_transform.cpp
-// Their shortcuts for this path's own calls (G3D_NATIVE_FAST, default on): the same effects, less parsing and probing.
-extern "C" void GX_HLE_FIFO_WritePackets_G3D(const uint8_t* data, uint32_t sizeBytes);  // gx_fifo.cpp
-extern "C" void GX__CallRegisterDisplayList_G3D(uint32_t listAddr, uint32_t nbytes);     // gx_dl.cpp
-extern "C" void GX__CallShapeDisplayList_G3D(uint32_t listAddr, uint32_t nbytes);        // gx_dl.cpp
-extern "C" void GX__ClearShapeDisplayLists_G3D();                                        // gx_dl.cpp
-extern "C" void GX__LoadTexObj_HLE(uint32_t oa, uint32_t tid);
-extern "C" void GX__LoadTlut_HLE(uint32_t oa, uint32_t tl);
-extern "C" void GX__SetArray_HLE(uint32_t a, uint32_t ba, uint32_t str);
-extern "C" void GX__SetZCompLoc_HLE(uint32_t bt);
-extern "C" void GX__LoadTexMtxImm_HLE(uint32_t ma, uint32_t id, uint32_t t);
-extern "C" void GX__LoadLightObjImm_HLE(uint32_t la, uint32_t lid);
-// The replay's by-value forms (gx_transform.cpp, gx_pixel.cpp).
-extern "C" void GX_HLE_LoadPosMtxImmHost(const float* m, uint32_t id);
-extern "C" void GX_HLE_LoadNrmMtxImmHost(const float* m, uint32_t id);
-extern "C" void GX_HLE_LoadTexMtxImmHost(const float* m, uint32_t id, uint32_t t);
-extern "C" void GX_HLE_SetFogHost(uint32_t t, float sz, float ez, float nz, float fz, uint32_t color);
-// Deferred draws (G3D_NATIVE_ASYNC=2): the HLE's per-thread state and the game thread's half of a deferral
-// (gx_dl.cpp, gx_fifo.cpp, gx_frame.cpp, gx_texture.cpp), Aurora's register shadow (GXManage.cpp) and deferred jobs
-// (gx_worker.hpp).
-extern "C" size_t GX_HLE_VertexStateBytes();
-extern "C" void GX_HLE_SaveVertexState(void* out);
-extern "C" void GX_HLE_LoadVertexState(const void* in);
-extern "C" bool GX_HLE_IdleForDeferral();
-extern "C" void GX_HLE_EnsureFrameActive();
-extern "C" void GX_HLE_InvalidatePublishedState();
-extern "C" void GX_HLE_KeepPublishedStateForNewJob();
-extern "C" bool GX_HLE_VertexStatePending();
-extern "C" bool GX_HLE_DisplayListRecording();
-extern "C" void GX_HLE_SetVertexStatePending(bool pending);
-// The carry's rewrite tracking (gx_fifo.cpp; gx_internal.h GxCarryRewriting).
-extern "C" bool GX_HLE_VtxRewritesPending();
-extern "C" void GX_HLE_VtxRewritesBegin(void* saved);
-extern "C" void GX_HLE_VtxRewritesFinish(const void* saved);
-extern "C" uint64_t GX_HLE_TakeVtxRewriteDraws();
-extern "C" size_t GXShadowVtxBytes();
-extern "C" void GXShadowSaveVtx(void* out);
-extern "C" void GXShadowLoadVtx(const void* in);
-extern "C" void GXShadowAfterDeferredDraw(int zCompLoc);
-extern "C" void GXShadowSaveDirty(uint32_t out[2]);
-extern "C" void GXShadowLoadDirty(const uint32_t in[2]);
-extern "C" bool GX_HLE_ApplyFifoVertexState(const uint8_t* data, uint32_t sizeBytes, uint32_t* drawFmtMask);
-extern "C" bool GX_HLE_ApplyListVertexState(uint32_t listAddr, uint32_t nbytes, uint32_t* drawFmtMask);
-extern "C" void GX_HLE_AfterDeferredDraw(int zCompLoc, uint32_t drawFmtMask);
-extern "C" void GX_HLE_DeferredPublishBegin();  // gx_dl.cpp: GX_HLE_AfterDeferredDraw over a run of mirrored draws
-extern "C" void GX_HLE_DeferredPublishNote(uint32_t drawFmtMask);
-extern "C" void GX_HLE_DeferredPublishFinish(bool published);
-extern "C" void GX_HLE_SetDrawWorker(bool worker);
-extern "C" size_t GX_HLE_TexLoadPlanBytes();
-extern "C" void GX_HLE_PlanTexLoadForJob(uint32_t oa, uint32_t tid, void* out);
-extern "C" void GX_HLE_RunTexLoadPlan(const void* in, uint32_t oa, uint32_t tid);
-extern "C" size_t GX_HLE_TlutLoadPlanBytes();
-extern "C" void GX_HLE_PlanTlutLoadForJob(uint32_t oa, uint32_t tl, void* out);
-extern "C" void GX_HLE_RunTlutLoadPlan(const void* in, uint32_t tl);
-extern "C" size_t GXShadowBytes();
-extern "C" void GXShadowSave(void* out);
-extern "C" void GXShadowUseOwn(void* storage);
-extern "C" void GXShadowLoad(const void* in);
-extern "C" uint32_t GXShadowDirtyState();
-extern "C" void GXShadowFlushDirty();
-namespace aurora::gfx::texture_replacement {
-bool tlut_mirror_active() noexcept;
-}  // namespace aurora::gfx::texture_replacement
-namespace aurora::gx::worker {
-struct DeferredJob;
-DeferredJob* begin_deferred_job(bool* followsJob = nullptr);
-void attach_deferred_job(DeferredJob* job) noexcept;
-void finish_deferred_job() noexcept;
-void flush() noexcept;
-}  // namespace aurora::gx::worker
 // Translated guest functions this calls.
 extern "C" void func_801A64B0_body(CpuContext* ctx);  // nw4r::g3d::DrawResMdlDirectly (the fallback)
 extern "C" void func_801A0E7C(CpuContext* ctx);       // G3DState::LoadFog(int)
@@ -137,32 +47,8 @@ extern "C" const uint32_t g_mkwGuardedFunctionCount;
 namespace g3dn {
 
 // ---------------------------------------------------------------------------------------------------------------
-// Recorder (g3d_native.h)
+// Recorder (G3D_NATIVE=2 verification)
 // ---------------------------------------------------------------------------------------------------------------
-// A byte vector whose resize leaves new elements uninitialized (value-initialization zeroed every recorded event's
-// bytes just before RecEvent wrote them). Only for buffers that are written before they are read: the recording and
-// what holds it (jobs, the verify copy).
-template <typename T>
-struct DefaultInitAllocator : std::allocator<T> {
-    template <typename U>
-    struct rebind {
-        using other = DefaultInitAllocator<U>;
-    };
-    DefaultInitAllocator() noexcept = default;
-    template <typename U>
-    DefaultInitAllocator(const DefaultInitAllocator<U>&) noexcept {}
-    template <typename U>
-    void construct(U* p) noexcept(std::is_nothrow_default_constructible_v<U>) {
-        ::new (static_cast<void*>(p)) U;
-    }
-    template <typename U, typename... Args>
-    void construct(U* p, Args&&... args) {
-        ::new (static_cast<void*>(p)) U(std::forward<Args>(args)...);
-    }
-};
-// The recording's byte buffer: a vector's interface for what reads it (size, data, [], swap, ==), and an append (Grow)
-// whose capacity check is the only work in line - the reallocation is out of line, so the appends that inline it keep
-// their registers (RecEvent's std::vector resize kept six callee-saved registers busy on every event).
 class RecBuf {
 public:
     RecBuf() = default;
@@ -181,7 +67,6 @@ public:
         std::swap(size_, o.size_);
         std::swap(cap_, o.cap_);
     }
-    // n more bytes, uninitialized (every caller writes them at once); where they start.
     uint8_t* Grow(size_t n) {
         if (cap_ - size_ < n) [[unlikely]] Reserve(size_ + n);
         uint8_t* p = data_ + size_;
@@ -204,129 +89,34 @@ private:
     size_t size_ = 0, cap_ = 0;
 };
 using RecBytes = RecBuf;
-using PlanBytes = std::vector<uint8_t, DefaultInitAllocator<uint8_t>>;  // a job's load plans (PlanLoads)
 
-thread_local bool g_nativeDraw = false;
 thread_local bool g_recOn = false;
 thread_local bool g_recSuppress = false;
-thread_local bool g_recJob = false;
 thread_local int g_recDepth = 0;
 static RecBytes s_rec;
-static size_t s_recLastFifo = SIZE_MAX;  // offset of the open FIFO event's header, if the last event is FIFO bytes
-// The offsets of the recording's events the game thread acts on once it defers the draw, in order, so it does not walk
-// every event: ScanForCarry's (z-compare locations, TLUT loads, list calls: s_recMarks) and PlanLoads' (texture and
-// TLUT loads: s_recLoadMarks). Cleared with s_rec at each recording (RunNative); only FIFO bytes are merged into an
-// earlier event, and those are never marked, so a marked offset stays put.
-// A list call the native draw recorded directly (RecListCall) keeps its range with its mark, so ScanForCarry need not
-// decode it from the payload (size 0: decode).
-struct RecMark {
-    uint32_t at;
-    uint32_t listAddr;
-    uint32_t listSize;
-};
-static std::vector<RecMark> s_recMarks;
-static std::vector<uint32_t> s_recLoadMarks;
-constexpr uint32_t kRecCarryTags = 1u << kRecSetZCompLoc | 1u << kRecLoadTlut | 1u << kRecShapeDL | 1u << kRecRegDL;
-constexpr uint32_t kRecLoadTags = 1u << kRecLoadTlut | 1u << kRecLoadTexObj;
-static_assert(kRecRegDL < 32, "RecTag fits the mark masks");
+static size_t s_recLastFifo = SIZE_MAX;
 
-namespace {
-// A recorded event's payload is a few words of HLE arguments (~16 bytes on average): copied inline, with
-// two overlapping moves, instead of a call into the C library's memcpy for each of ~1,700 events a frame.
-inline void CopyRecPayload(uint8_t* dst, const void* payload, uint32_t bytes) {
-    const auto* src = static_cast<const uint8_t*>(payload);
-    if (bytes > 32) {
-        std::memcpy(dst, src, bytes);
-    } else if (bytes >= 16) {
-        uint8_t head[16], tail[16];
-        std::memcpy(head, src, 16);
-        std::memcpy(tail, src + bytes - 16, 16);
-        std::memcpy(dst, head, 16);
-        std::memcpy(dst + bytes - 16, tail, 16);
-    } else if (bytes >= 8) {
-        uint64_t head, tail;
-        std::memcpy(&head, src, 8);
-        std::memcpy(&tail, src + bytes - 8, 8);
-        std::memcpy(dst, &head, 8);
-        std::memcpy(dst + bytes - 8, &tail, 8);
-    } else if (bytes >= 4) {
-        uint32_t head, tail;
-        std::memcpy(&head, src, 4);
-        std::memcpy(&tail, src + bytes - 4, 4);
-        std::memcpy(dst, &head, 4);
-        std::memcpy(dst + bytes - 4, &tail, 4);
-    } else {
-        for (uint32_t i = 0; i < bytes; ++i) dst[i] = src[i];
-    }
-}
-// One event appended: RecEvent, and the native draw's own GX calls (RecWords, RecListCall, Fifo::Flush: in line, with
-// the tag and size constants there).
-[[gnu::always_inline]] inline void RecEventInline(uint8_t tag, const void* payload, uint32_t bytes) {
-    const bool fifo = tag == kRecFifo || tag == kRecFifoG3D;
-    // Consecutive FIFO bytes are one event, however written (bytes of the two kinds only with their own kind).
-    // Grow leaves the new bytes uninitialized: every one of them is written right after.
-    if (fifo && s_recLastFifo != SIZE_MAX && s_rec[s_recLastFifo] == tag) {
+void RecEvent(uint8_t tag, const void* payload, uint32_t bytes) {
+    if (tag == kRecFifo && s_recLastFifo != SIZE_MAX && s_rec[s_recLastFifo] == tag) {
         uint32_t len;
         std::memcpy(&len, &s_rec[s_recLastFifo + 1], 4);
         len += bytes;
         std::memcpy(&s_rec[s_recLastFifo + 1], &len, 4);
-        CopyRecPayload(s_rec.Grow(bytes), payload, bytes);
+        std::memcpy(s_rec.Grow(bytes), payload, bytes);
         return;
     }
     const size_t at = s_rec.size();
-    s_recLastFifo = fifo ? at : SIZE_MAX;
-    if ((kRecCarryTags >> (tag & 31)) & 1u) s_recMarks.push_back(RecMark{static_cast<uint32_t>(at), 0, 0});
-    if ((kRecLoadTags >> (tag & 31)) & 1u) s_recLoadMarks.push_back(static_cast<uint32_t>(at));
+    s_recLastFifo = (tag == kRecFifo) ? at : SIZE_MAX;
     uint8_t* p = s_rec.Grow(5 + bytes);
     p[0] = tag;
     std::memcpy(p + 1, &bytes, 4);
-    CopyRecPayload(p + 5, payload, bytes);
-}
-}  // namespace
-
-void RecEvent(uint8_t tag, const void* payload, uint32_t bytes) { RecEventInline(tag, payload, bytes); }
-
-void RecGuestWords(uint32_t* out, uint32_t addr, uint32_t words) {
-    for (uint32_t i = 0; i < words; ++i) out[i] = Memory::Read32(addr + 4 * i);
+    if (bytes != 0) std::memcpy(p + 5, payload, bytes);
 }
 
 namespace {
 
-bool s_fast = true;      // G3D_NATIVE_FAST (default on): the HLE shortcuts above
-bool s_envelope = true;  // G3D_NATIVE_ENVELOPE (default on): skinned shapes too (0: declined, as in M1)
-bool s_shape = true;     // G3D_NATIVE_SHAPE (default on, with G3D_NATIVE_FAST): shape lists from per-list records
+bool s_envelope = true;      // G3D_NATIVE_ENVELOPE (default on): skinned shapes too
 uint64_t s_drawRecords = 0;  // DRAW records (Draw1Mat1ShpDirectly calls) drawn natively
-
-// While a job records (RunNative, G3D_NATIVE_ASYNC; game thread): the native draw's own GX calls are recorded here, in
-// line, instead of through their HLE entries. An entry reached with the recorder on, suppressing, at depth 0 (as every
-// call from the native draw's own code is: the depth is only raised inside an entry) records its event and returns at
-// once (g3d_native.h HleRec); with g_recJob its event has the job tags (kRecFifoG3D, kRecShapeDL, kRecRegDL). The
-// same event, written here, without the call, the payload built for the entry and its recorder checks. Its argument
-// checks before the recorder (a list's zero address or size, empty FIFO bytes) are repeated here.
-bool s_recDirect = false;
-inline bool RecDirect() { return s_recDirect && g_recDepth == 0; }
-// The event of a GX entry recording host-order words (G3D_REC_HLE); false: not recording a job, call the entry.
-template <typename... W>
-inline bool RecWords(uint8_t tag, W... words) {
-    if (!RecDirect()) return false;
-    const uint32_t payload[] = {static_cast<uint32_t>(words)...};
-    RecEventInline(tag, payload, sizeof payload);
-    return true;
-}
-// A display-list call's event: its FIFO form (0x40, big-endian address and size), as the list entries record it.
-inline void RecListCall(uint8_t tag, uint32_t addr, uint32_t size) {
-    uint8_t payload[9];
-    payload[0] = 0x40;
-    const uint32_t a = __builtin_bswap32(addr), s = __builtin_bswap32(size);
-    std::memcpy(payload + 1, &a, 4);
-    std::memcpy(payload + 5, &s, 4);
-    RecEventInline(tag, payload, 9);
-    // A shape or register list's event is always a new one, marked last (RecEventInline): it keeps the range.
-    if (tag == kRecShapeDL || tag == kRecRegDL) {
-        s_recMarks.back().listAddr = addr;
-        s_recMarks.back().listSize = size;
-    }
-}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Guest memory (big-endian; the same accessors translated code uses, so writes are dirty-tracked)
@@ -421,12 +211,7 @@ public:
     }
     void Flush() {
         if (n_ != 0) {
-            if (RecDirect())  // the event GX_HLE_FIFO_WritePackets_G3D (job tag) or GX_HLE_FIFO_WriteBurst records
-                RecEventInline(s_fast ? kRecFifoG3D : kRecFifo, buf_, n_);
-            else if (s_fast)
-                GX_HLE_FIFO_WritePackets_G3D(buf_, n_);
-            else
-                GX_HLE_FIFO_WriteBurst(buf_, n_);
+            GX_HLE_FIFO_WriteBurst(buf_, n_);
             n_ = 0;
         }
     }
@@ -508,24 +293,23 @@ private:
     // primitive list.
     enum class List { kMaterial, kShape };
     void CallDL(uint32_t addr, uint32_t size, List kind) {
-        fifo_.Flush();
-        const bool reg = s_fast && kind == List::kMaterial;
-        const bool shape = !reg && s_fast && s_shape;
-        if (RecDirect()) {
-            // The entry's event (GX__CallDisplayList_HLE records the FIFO tag); like the entries, nothing for a list
-            // with no address or size.
-            if (addr != 0 && size != 0) RecListCall(reg ? kRecRegDL : shape ? kRecShapeDL : kRecFifo, addr, size);
-        } else if (reg) {
-            GX__CallRegisterDisplayList_G3D(addr, size);
-        } else if (shape) {
-            GX__CallShapeDisplayList_G3D(addr, size);
-        } else {
-            GX__CallDisplayList_HLE(addr, size);
+        (void)kind;
+        if (addr == 0 || size == 0) return;
+        const uint32_t gd = R32(0x805A37B0u);
+        if (gd != 0 && R32(gd + 0x5FCu) != 0) [[unlikely]] {
+            fifo_.Flush();
+            CpuContext call = *ctx_;
+            InvokeIndirectCpu(0x801F0E10u, &call);
         }
+        fifo_.U8(0x40);
+        fifo_.U32(addr);
+        fifo_.U32(size);
     }
 
     void SetArray(uint32_t attr, uint32_t base, uint32_t stride) {  // GXSetArray
-        if (!RecWords(kRecSetArray, attr, base, stride)) GX__SetArray_HLE(attr, base, stride);
+        const uint32_t idx = (attr == 25u) ? 1u : (attr - 9u);
+        fifo_.CP(static_cast<uint8_t>(0xA0u + idx), base & 0x1FFFFFFFu);
+        fifo_.CP(static_cast<uint8_t>(0xB0u + idx), stride);
     }
     void LoadFog(int id);
     void LoadResMatMisc(uint32_t misc);
@@ -614,7 +398,9 @@ void Drawer::LoadResMatMisc(uint32_t misc) {  // Misc::GXSetZCompLoc
         W32(kMiscFlag, flag | 1);
         W8(kMiscZComp, beforeTex);
         fifo_.Flush();
-        if (!RecWords(kRecSetZCompLoc, beforeTex)) GX__SetZCompLoc_HLE(beforeTex);
+        CpuContext call = *ctx_;
+        call.gpr[3] = beforeTex;
+        InvokeIndirectCpu(0x801F47A8u, &call);
         SyncSet();
     }
 }
@@ -633,7 +419,12 @@ void Drawer::LoadResTlutObj(uint32_t tlut) {  // TlutState::LoadResTlutObj
             W32(cached + 4, a1);
             W32(cached + 8, a2);
             fifo_.Flush();
-            if (!RecWords(kRecLoadTlut, obj, i)) GX__LoadTlut_HLE(obj, i);
+            {
+                CpuContext call = *ctx_;
+                call.gpr[3] = obj;
+                call.gpr[4] = i;
+                InvokeIndirectCpu(0x801F302Cu, &call);
+            }
             W8(kTex + 0x100, R8(kTex + 0x100) & uint8_t(~(1u << i)));  // TexState::Invalidate(map i)
         }
     }
@@ -653,7 +444,12 @@ void Drawer::LoadResTexObj(uint32_t tex) {  // TexState::LoadResTexObj
             W8(kTex + 0x100, valid | mask);
             for (uint32_t w = 0; w < 8; ++w) W32(cached + 4 * w, R32(obj + 4 * w));
             fifo_.Flush();
-            if (!RecWords(kRecLoadTexObj, obj, i)) GX__LoadTexObj_HLE(obj, i);
+            {
+                CpuContext call = *ctx_;
+                call.gpr[3] = obj;
+                call.gpr[4] = i;
+                InvokeIndirectCpu(0x801F2FB0u, &call);
+            }
             // TexCoordScaleState::UpdateTexMapSize: GXGetTexObjWidth/Height from image0.
             const uint32_t image0 = R32(obj + 8);
             W16(kTcs + 4 + i * 4, uint16_t((image0 & 0x3FF) + 1));
@@ -763,7 +559,12 @@ void Drawer::LoadLightSet(int id, uint32_t masks[4], uint32_t& amb) {  // LightS
                 slot = j;
             }
             fifo_.Flush();
-            if (!RecWords(kRecLoadLightObj, obj + 4, 1u << slot)) GX__LoadLightObjImm_HLE(obj + 4, 1u << slot);
+            {
+                CpuContext call = *ctx_;
+                call.gpr[3] = obj + 4;
+                call.gpr[4] = 1u << slot;
+                InvokeIndirectCpu(0x801F2418u, &call);
+            }
             W8(kLoaded + uint32_t(slot), uint8_t(lightId));
         }
         const uint32_t idFlag = 1u << slot;
@@ -881,11 +682,9 @@ void Drawer::LoadResTexSrt(uint32_t srt) {
         if (!(post & (1u << i))) {
             post |= 1u << i;
             W32(kPostTexMtx, post);
-            // GXLoadTexMtxImm(identity, GX_PTTEXMTX0 + 3i, GX_MTX3x4): the matrix in guest memory, as the guest's.
-            const uint32_t m = frame_.Scratch(16);
-            for (uint32_t w = 0; w < 12; ++w) W32(m + 4 * w, (w == 0 || w == 5 || w == 10) ? 0x3F800000u : 0u);
-            fifo_.Flush();
-            GX__LoadTexMtxImm_HLE(m, 64 + 3 * i, 0);
+            // GXLoadTexMtxImm(identity, GX_PTTEXMTX0 + 3i, GX_MTX3x4): direct XF 0x500 + 12*i.
+            fifo_.XFHdr(static_cast<uint16_t>(0x500u + 12u * i), 12u);
+            for (uint32_t w = 0; w < 12; ++w) fifo_.U32((w == 0 || w == 5 || w == 10) ? 0x3F800000u : 0u);
         }
     }
 }
@@ -1282,567 +1081,10 @@ Decline Check(const CpuContext* ctx, uint32_t mdl, ModelInfo& info) {
     return d;
 }
 
-bool s_compiled = true;  // G3D_NATIVE_COMPILED (default on)
-
-// ---------------------------------------------------------------------------------------------------------------
-// Jobs (G3D_NATIVE_ASYNC): a native draw as a recording of its GX HLE calls, replayed later. The draw runs with the
-// recorder suppressing every outermost GX HLE call (as verify's native pass does: G3DState, the byte code walk and
-// the translated callees run for real), each call recorded with its arguments, matrices and fog by value; the replay
-// makes the same calls in the same order. 1: replayed at once on the game thread (checks that the recording is
-// complete: frames must be identical to G3D_NATIVE_ASYNC=0).
-// ---------------------------------------------------------------------------------------------------------------
-int s_async = 2;  // G3D_NATIVE_ASYNC (default 2 = draw worker + vertex-state carry, the verified/timed mode; 0 = inline)
-bool s_carry = true;  // G3D_NATIVE_CARRY (async 2): the worker carries the vertex state (0: the game thread mirrors it)
-bool s_takeBackMirror = true;  // G3D_NATIVE_TAKEBACK: mirror (default) or wait (MaterializeVertexState)
-uint64_t s_pendingFirst = 0;   // game thread: the first deferred job since it last took the vertex state back
-struct JobStats {
-    // Game thread: jobs recorded, their bytes; deferred to the worker; replayed on the game thread instead (not
-    // eligible: __gx dirty state or HLE work in flight; or the vertex-state mirror could not follow the recording).
-    uint64_t jobs = 0, bytes = 0, deferred = 0, notEligible = 0, mirrorFallback = 0;
-    uint64_t slotWaits = 0;  // game thread: a job slot still held by the worker (all kSlots in flight)
-    uint64_t followsJob = 0;  // deferred jobs right after the previous one in the stream (the worker keeps its mirrors)
-    // The carry: deferred jobs that started from the worker's own vertex state; times the game thread took the state
-    // back (a GX entry needed it), of them the times it waited for the worker, and the wait.
-    uint64_t carried = 0, materialized = 0, materializeWaits = 0, materializeWaitNanos = 0;
-    uint64_t takeBackMirrored = 0;  // pending jobs the game thread mirrored when it took the state back (not yet done)
-    // Take-backs per reason (gx_internal.h GxTakeBackReason, kTakeBackNames), and of them those that put rewrites back.
-    uint64_t takeBackBy[8] = {}, takeBackRewrites = 0;
-    // Either thread: replayed events, failed replays, worker jobs that ended with dirty shadow state (a cache line of
-    // their own: the worker writes them).
-    alignas(64) std::atomic<uint64_t> events{0};
-    std::atomic<uint64_t> failed{0}, leftoverDirty{0};
-};
-JobStats s_jobStats;
-
-// A spin-wait iteration's hint to the core.
-inline void CpuRelax() {
-#if defined(__x86_64__)
-    _mm_pause();
-#elif defined(__aarch64__)
-    __asm__ volatile("yield");
-#endif
-}
-
-inline float BitsF32(uint32_t u) {
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-
-// The recorded calls, in order; false at an event it cannot replay (none expected: verify found no kRecOther). With
-// plans (a deferred draw's, PlanLoads), its texture and TLUT loads run their plans instead of the HLE entries.
-bool Replay(const RecBytes& rec, const uint8_t* plans = nullptr) {
-    size_t p = 0;
-    uint64_t events = 0;  // added to the shared count once (the game thread writes the stats next to it)
-    struct AddEvents {
-        uint64_t& n;
-        ~AddEvents() { s_jobStats.events.fetch_add(n, std::memory_order_relaxed); }
-    } addEvents{events};
-    while (p + 5 <= rec.size()) {
-        const uint8_t tag = rec[p];
-        uint32_t len;
-        std::memcpy(&len, &rec[p + 1], 4);
-        const uint8_t* d = rec.data() + p + 5;
-        const auto word = [d](uint32_t i) {
-            uint32_t w;
-            std::memcpy(&w, d + 4 * i, 4);
-            return w;
-        };
-        const auto be32 = [d](uint32_t off) {
-            return uint32_t(d[off]) << 24 | uint32_t(d[off + 1]) << 16 | uint32_t(d[off + 2]) << 8 | d[off + 3];
-        };
-        float m[12] = {};
-        ++events;
-        switch (tag) {
-        case kRecFifo: GX_HLE_FIFO_WriteBurst(d, len); break;
-        case kRecFifoG3D: GX_HLE_FIFO_WritePackets_G3D(d, len); break;
-        case kRecShapeDL: GX__CallShapeDisplayList_G3D(be32(1), be32(5)); break;
-        case kRecRegDL: GX__CallRegisterDisplayList_G3D(be32(1), be32(5)); break;
-        case kRecLoadTexObj:
-            if (plans == nullptr) {
-                GX__LoadTexObj_HLE(word(0), word(1));
-            } else {
-                GX_HLE_RunTexLoadPlan(plans, word(0), word(1));
-                plans += GX_HLE_TexLoadPlanBytes();
-            }
-            break;
-        case kRecLoadTlut:
-            if (plans == nullptr) {
-                GX__LoadTlut_HLE(word(0), word(1));
-            } else {
-                GX_HLE_RunTlutLoadPlan(plans, word(1));
-                plans += GX_HLE_TlutLoadPlanBytes();
-            }
-            break;
-        case kRecSetArray: GX__SetArray_HLE(word(0), word(1), word(2)); break;
-        case kRecSetZCompLoc: GX__SetZCompLoc_HLE(word(0)); break;
-        case kRecLoadLightObj: GX__LoadLightObjImm_HLE(word(0), word(1)); break;
-        case kRecSetFog:
-            GX_HLE_SetFogHost(word(0), BitsF32(word(1)), BitsF32(word(2)), BitsF32(word(3)), BitsF32(word(4)), word(5));
-            break;
-        case kRecLoadPosMtxImm:
-            for (uint32_t i = 0; i < 12; ++i) m[i] = BitsF32(word(1 + i));
-            GX_HLE_LoadPosMtxImmHost(m, word(0));
-            break;
-        case kRecLoadNrmMtxImm:
-            for (uint32_t i = 0; i < 12; ++i) m[i] = BitsF32(word(1 + i));
-            GX_HLE_LoadNrmMtxImmHost(m, word(0));
-            break;
-        case kRecLoadTexMtxImm:  // u32 id, u32 type, then 12 (3x4) or 8 (2x4) words
-            for (uint32_t i = 0; i + 2 < len / 4 && i < 12; ++i) m[i] = BitsF32(word(2 + i));
-            GX_HLE_LoadTexMtxImmHost(m, word(0), word(1));
-            break;
-        default: return false;
-        }
-        p += 5 + len;
-    }
-    return true;
-}
-
-// G3D_NATIVE_ASYNC=2: the replay on the draw worker, into a deferred job (aurora gx_worker.hpp) whose Job item the
-// game thread puts in its command stream where the draw was, so the GX thread decodes it there. The worker replays on
-// its own HLE state and register shadow (per thread), loaded with the game thread's at the recording; the game thread
-// brings its own state to where the replay leaves it (vertex state from the recording's CP writes and arrays; the
-// texture and TLUT loads planned, with their table work and guest writes, and their register shadow; __gx;
-// GX_HLE_AfterDeferredDraw) and goes on. The worker touches no guest-thread table (gx_internal.h g_texObjGuard): a
-// load's plan carries a copy of its host object. Inputs the replay reads later are the ones the GX thread already reads
-// later (resource display lists, vertex and matrix arrays, texture and palette data): a GX sync waits for the GX
-// thread, which waits for the job.
-struct Job {
-    RecBytes rec;                      // the recording
-    PlanBytes plans;                   // its texture and TLUT loads' plans, in order (PlanLoads)
-    std::vector<uint8_t> vertexState;  // the game thread's HLE vertex state at the recording
-    std::vector<uint8_t> shadow;       // its Aurora register shadow
-    uint32_t mxcsr = 0;                // its float environment (the HLE and Aurora convert floats)
-    bool compiled = false;
-    // Nothing entered the command stream since the previous job's item (begin_deferred_job): the GX thread decodes
-    // this job from the state the previous one left, which the worker's published-state mirrors describe, so it keeps
-    // them (otherwise invalidated: every vertex descriptor, array and texture published again).
-    bool followsJob = false;
-    // The vertex-state carry (G3D_NATIVE_CARRY, default on): the game thread's vertex state was stale at the recording
-    // (an earlier deferred draw's, not taken back yet), so the worker starts from its own, as the previous job left
-    // it (vertexState unused), keeping its own vertex fields of the shadow too. At the end of every job the worker
-    // publishes both for the game thread to take back (GX_HLE_MaterializeVertexStateSlow).
-    bool carry = false;
-    std::vector<uint8_t> endVertexState;
-    std::vector<uint8_t> endShadowVtx;
-    aurora::gx::worker::DeferredJob* aurora = nullptr;
-};
-
-// Jobs go to the worker through a ring of slots reused in turn (their buffers keep their capacity): the game thread
-// fills the slot after the last one it handed over and publishes it (published_), the worker replays slots in order
-// and counts them done (done_). Between jobs the worker spins a while (a frame's draws come a few dozen microseconds
-// apart) before it parks; the game thread wakes it only when it has parked.
-class DrawWorker {
-public:
-    static constexpr uint64_t kSlots = 64;
-    // Game thread: the slot for its next job (waits while the worker still holds it). Handed over by Push, or left
-    // unpublished: the next Acquire returns it again.
-    // One slot short of the ring: the last job done keeps its end state (MaterializeVertexState reads it).
-    Job& Acquire() {
-        Start();
-        if (head_ - done_.load(std::memory_order_acquire) >= kSlots - 1) {
-            ++s_jobStats.slotWaits;
-            aurora::gx::worker::flush();  // as LastJobDone
-            WaitDone(head_ - kSlots + 2);
-        }
-        return slots_[head_ % kSlots];
-    }
-    // Game thread: jobs handed over, jobs the worker has done (their slots' end states published), a job's slot.
-    uint64_t Head() const { return head_; }
-    uint64_t Done() const { return done_.load(std::memory_order_acquire); }
-    const Job& Slot(uint64_t seq) const { return slots_[seq % kSlots]; }
-    void Push() {
-        published_.store(++head_, std::memory_order_seq_cst);
-        if (parked_.load(std::memory_order_seq_cst)) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            cv_.notify_one();
-        }
-    }
-    // Game thread: the last job it handed over, once the worker has done it (waits for that); waited: whether it had
-    // to. Its end state stays put until the game thread hands over kSlots more jobs.
-    const Job& LastJobDone(bool* waited) const {
-        *waited = done_.load(std::memory_order_acquire) < head_;
-        if (*waited) {
-            // The GX thread must be able to reach the job's item (a worker in sync() waits for it): hand it over.
-            aurora::gx::worker::flush();
-            WaitDone(head_);
-        }
-        return slots_[(head_ - 1) % kSlots];
-    }
-private:
-    void Start() {
-        if (started_) return;
-        started_ = true;
-        if (const char* v = std::getenv("G3D_NATIVE_SPIN_US")) spin_ = std::chrono::microseconds(std::atoi(v));
-        std::thread([this] { Run(); }).detach();  // runs as long as the process (the GX thread waits on its jobs)
-    }
-    // Game thread: until the worker has done `target` jobs. It does not park with jobs published, so this spins.
-    void WaitDone(uint64_t target) const {
-        for (uint32_t i = 1; done_.load(std::memory_order_acquire) < target; ++i) {
-            CpuRelax();
-            if (i % 4096 == 0) std::this_thread::yield();
-        }
-    }
-    // Worker: until a job after `tail` is published.
-    void WaitForJob(uint64_t tail) {
-        const auto until = std::chrono::steady_clock::now() + spin_;
-        for (uint32_t i = 1;; ++i) {
-            if (published_.load(std::memory_order_acquire) != tail) return;
-            CpuRelax();
-            if (i % 64 == 0 && std::chrono::steady_clock::now() >= until) break;
-        }
-        std::unique_lock<std::mutex> lock(mutex_);
-        parked_.store(true, std::memory_order_seq_cst);
-        while (published_.load(std::memory_order_seq_cst) == tail) cv_.wait(lock);
-        parked_.store(false, std::memory_order_relaxed);
-    }
-    void Run() {
-        GX_HLE_SetDrawWorker(true);
-        std::vector<uint8_t> shadow(GXShadowBytes());
-        GXShadowUseOwn(shadow.data());
-        std::vector<uint8_t> ownVtx(GXShadowVtxBytes());
-        for (uint64_t tail = 0;; ++tail) {
-            if (published_.load(std::memory_order_acquire) == tail) WaitForJob(tail);
-            Job& job = slots_[tail % kSlots];
-            // The game thread's float environment (x86 MXCSR, AArch64 FPCR: FZ carries FPSCR[NI]), so replayed
-            // conversions treat denormals as the game thread would; on AArch64 the worker used the default FPCR.
-            MkwSetHostFpControl(job.mxcsr);
-            if (job.carry) {  // its own vertex state, and its own vertex fields over the game thread's shadow
-                GXShadowSaveVtx(ownVtx.data());
-                GXShadowLoad(job.shadow.data());
-                GXShadowLoadVtx(ownVtx.data());
-            } else {
-                GX_HLE_LoadVertexState(job.vertexState.data());
-                GXShadowLoad(job.shadow.data());
-            }
-            if (job.followsJob) {
-                GX_HLE_KeepPublishedStateForNewJob();
-            } else {
-                GX_HLE_InvalidatePublishedState();
-            }
-            aurora::gx::worker::attach_deferred_job(job.aurora);
-            g_nativeDraw = job.compiled;
-            if (!Replay(job.rec, job.plans.data())) s_jobStats.failed.fetch_add(1, std::memory_order_relaxed);
-            g_nativeDraw = false;
-            if (GXShadowDirtyState() != 0) {
-                GXShadowFlushDirty();
-                s_jobStats.leftoverDirty.fetch_add(1, std::memory_order_relaxed);
-            }
-            aurora::gx::worker::finish_deferred_job();
-            if (s_carry) {  // published before done_ (release): the game thread reads them after seeing the job done
-                job.endVertexState.resize(GX_HLE_VertexStateBytes());
-                GX_HLE_SaveVertexState(job.endVertexState.data());
-                job.endShadowVtx.resize(GXShadowVtxBytes());
-                GXShadowSaveVtx(job.endShadowVtx.data());
-            }
-            done_.store(tail + 1, std::memory_order_release);
-        }
-    }
-
-    std::array<Job, kSlots> slots_;
-    uint64_t head_ = 0;      // game thread: jobs it handed over
-    bool started_ = false;   // game thread
-    std::chrono::microseconds spin_{100};  // G3D_NATIVE_SPIN_US
-    alignas(64) std::atomic<uint64_t> published_{0};  // written by the game thread
-    alignas(64) std::atomic<uint64_t> done_{0};       // written by the worker, as is the next
-    std::atomic<bool> parked_{false};
-    alignas(64) std::mutex mutex_;  // parking only
-    std::condition_variable cv_;
-};
-// Never destroyed: its detached thread waits on it until the process ends.
-DrawWorker& Worker() {
-    static DrawWorker* worker = new DrawWorker;
-    return *worker;
-}
-
-bool MirrorVertexState(int& zCompLoc, uint32_t& drawFmtMask, const RecBytes& rec = s_rec);
-// gx_internal.h GxTakeBackReason (not included here), for the carry stats.
-constexpr int kTakeBackNativeDraw = 6;
-constexpr const char* kTakeBackNames[8] = {"entry", "GXBegin", "FIFO draw", "FIFO CP write", "FIFO indexed XF",
-                                           "FIFO list call", "native draw", "log full"};
-
-// The vertex-state carry: the game thread takes the vertex state back when a GX entry point needs it (gx_internal.h
-// GX_HLE_MaterializeIfPending) or a draw is replayed here. G3D_NATIVE_TAKEBACK=mirror (default): from the end state
-// the worker published for the last pending job it has done - or, if it has done none, the game thread's own stale
-// state, which is exactly the state the first pending job started from (MaterializeVertexState loads it back if this
-// thread rewrote parts of it) - then the
-// pending jobs it has not done yet mirrored here from their recordings, as without the carry (MirrorVertexState and
-// the shadow's descriptors and formats per job: GX_HLE_AfterDeferredDraw); no waiting. If a recording cannot be
-// mirrored, and with G3D_NATIVE_TAKEBACK=wait: wait for the last job and take the worker's state after it (what
-// replaying the draws here would have left). Also while the guest records a display list: mirroring republishes the
-// jobs' descriptors and formats to Aurora (GX_HLE_AfterDeferredDraw), which would encode them into the list Aurora
-// records (GX__BeginDisplayList_HLE takes the state back first, so this is a guard, not a path taken).
-void MaterializeJobsVertexState() {
-    GX_HLE_SetVertexStatePending(false);
-    ++s_jobStats.materialized;
-    DrawWorker& w = Worker();
-    const uint64_t head = w.Head();
-    if (s_takeBackMirror && !GX_HLE_DisplayListRecording()) {
-        uint64_t from = w.Done();
-        if (from >= head) {  // all done: the last one's end state
-            const Job& last = w.Slot(head - 1);
-            GX_HLE_LoadVertexState(last.endVertexState.data());
-            GXShadowLoadVtx(last.endShadowVtx.data());
-            return;
-        }
-        if (from > s_pendingFirst) {
-            const Job& done = w.Slot(from - 1);
-            GX_HLE_LoadVertexState(done.endVertexState.data());
-            GXShadowLoadVtx(done.endShadowVtx.data());
-        } else {
-            from = s_pendingFirst;
-        }
-        // GX_HLE_AfterDeferredDraw clears the shadow's dirty bits, as the job's replay leaves them right after its
-        // draw; the bits this thread's GX calls set since then (a gen mode, SU texture registers...) still have to be
-        // sent, so they are put back after the mirror (they include no vertex bits: setting those takes the state back
-        // first).
-        uint32_t dirty[2];
-        GXShadowSaveDirty(dirty);
-        bool mirrored = true;
-        // Each mirrored draw's GX_HLE_AfterDeferredDraw, published once for the run (gx_dl.cpp
-        // GX_HLE_DeferredPublishFinish: only the last publications survive, and the dirty bits are put back below).
-        GX_HLE_DeferredPublishBegin();
-        for (uint64_t seq = from; seq < head && mirrored; ++seq) {
-            int zCompLoc = -1;  // set on this thread when the job was deferred
-            uint32_t drawFmtMask = 0;
-            mirrored = MirrorVertexState(zCompLoc, drawFmtMask, w.Slot(seq).rec);
-            if (mirrored) GX_HLE_DeferredPublishNote(drawFmtMask);
-        }
-        GX_HLE_DeferredPublishFinish(mirrored);
-        GXShadowLoadDirty(dirty);
-        s_jobStats.takeBackMirrored += head - from;
-        if (mirrored) return;
-    }
-    const auto start = std::chrono::steady_clock::now();
-    bool waited = false;
-    const Job& last = w.LastJobDone(&waited);
-    if (waited) {
-        ++s_jobStats.materializeWaits;
-        s_jobStats.materializeWaitNanos += static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
-    }
-    GX_HLE_LoadVertexState(last.endVertexState.data());
-    GXShadowLoadVtx(last.endShadowVtx.data());
-}
-
-// The take-back. If this thread rewrote parts of the vertex state while it was pending (gx_internal.h
-// GxCarryRewriting), the jobs' end state is rebuilt from the stale state they started from, the logged Aurora calls
-// replayed on it, and the rewritten parts put back (GX_HLE_VtxRewritesBegin / Finish): sequential execution's state.
-std::vector<uint8_t> s_rewriteSaved;  // game thread
-void MaterializeVertexState(int reason) {
-    s_jobStats.takeBackBy[reason >= 0 && reason < 8 ? reason : 0] += 1;
-    const bool rewrites = GX_HLE_VtxRewritesPending();
-    if (rewrites) {
-        ++s_jobStats.takeBackRewrites;
-        s_rewriteSaved.resize(GX_HLE_VertexStateBytes());
-        GX_HLE_VtxRewritesBegin(s_rewriteSaved.data());
-    }
-    MaterializeJobsVertexState();
-    if (rewrites) GX_HLE_VtxRewritesFinish(s_rewriteSaved.data());
-}
-
-// The list ranges ScanForCarry has marked (below). Marks are sticky (gx_guest_write.h: g_trackedPages bits are only
-// ever set), so marking a range again changes nothing: a direct-mapped memo of ranges already marked skips it. The
-// same model lists are deferred every frame (~1,200 list calls a frame, each an address canonicalization and a page
-// mask test before). Game thread.
-inline void NoteListTracked(uint32_t addr, uint32_t size) {
-    static std::array<uint64_t, 1024> s_noted{};  // addr << 32 | size, + 1 (0: empty)
-    const uint64_t key = (uint64_t{addr} << 32 | size) + 1;
-    uint64_t& slot = s_noted[((addr >> 5) * 0x9E3779B1u) >> 22];
-    if (slot == key) return;
-    GxGuestWrite::NoteTrackedRange(addr, size);
-    slot = key;
-}
-
-// With the carry, the game thread's whole half of a recorded draw beyond the loads: the last z-compare location it
-// set (-1: none), and false when a TLUT load must stay on this thread (Aurora's texture-replacement palette mirror).
-// Only the marked events (s_recMarks: every event of these tags, in order).
-bool ScanForCarry(int& zCompLoc) {
-    for (const RecMark& mark : s_recMarks) {
-        if (mark.listSize != 0) {  // a list call recorded directly (RecListCall): its range, as decoded below
-            NoteListTracked(mark.listAddr, mark.listSize);
-            continue;
-        }
-        const uint32_t p = mark.at;
-        const uint8_t tag = s_rec[p];
-        uint32_t len;
-        std::memcpy(&len, &s_rec[p + 1], 4);
-        if (tag == kRecSetZCompLoc) {
-            uint32_t w;
-            std::memcpy(&w, &s_rec[p + 5], 4);
-            zCompLoc = static_cast<int>(w & 1);
-        } else if (tag == kRecLoadTlut && aurora::gfx::texture_replacement::tlut_mirror_active()) {
-            return false;
-        } else if ((tag == kRecShapeDL || tag == kRecRegDL) && len >= 9) {
-            // The worker reads these lists by their write generations (gx_dl.cpp): mark their pages here, before the
-            // hand-off, as MirrorVertexState does through GX_HLE_ApplyListVertexState (gx_guest_write.h: a consumer
-            // on another thread is exact only if the guest thread marked its range first). Before, only the worker
-            // marked them, racing the game thread's AnyTracked check on its next write.
-            const uint8_t* d = &s_rec[p + 5];
-            const auto be32 = [d](uint32_t off) {
-                return uint32_t(d[off]) << 24 | uint32_t(d[off + 1]) << 16 | uint32_t(d[off + 2]) << 8 | d[off + 3];
-            };
-            NoteListTracked(be32(1), be32(5));
-        }
-    }
-    return true;
-}
-
-// The game thread's half of a recorded draw (in s_rec), part one: its HLE vertex state as the replay leaves it. False
-// when it could not follow (a list it cannot walk, a draw in FIFO bytes) or a TLUT load must stay on this thread
-// (Aurora's texture-replacement palette mirror): the caller restores the vertex state and replays the draw itself.
-// Nothing here touches the guest-thread tables or guest memory, so a false costs nothing to undo.
-bool MirrorVertexState(int& zCompLoc, uint32_t& drawFmtMask, const RecBytes& rec) {  // rec: s_rec
-    size_t p = 0;
-    while (p + 5 <= rec.size()) {
-        const uint8_t tag = rec[p];
-        uint32_t len;
-        std::memcpy(&len, &rec[p + 1], 4);
-        const uint8_t* d = rec.data() + p + 5;
-        const auto word = [d](uint32_t i) {
-            uint32_t w;
-            std::memcpy(&w, d + 4 * i, 4);
-            return w;
-        };
-        const auto be32 = [d](uint32_t off) {
-            return uint32_t(d[off]) << 24 | uint32_t(d[off + 1]) << 16 | uint32_t(d[off + 2]) << 8 | d[off + 3];
-        };
-        uint32_t mask = 0;
-        switch (tag) {
-        case kRecFifo:
-        case kRecFifoG3D:
-            if (!GX_HLE_ApplyFifoVertexState(d, len, &mask)) return false;
-            break;
-        case kRecShapeDL:
-        case kRecRegDL:
-            if (!GX_HLE_ApplyListVertexState(be32(1), be32(5), &mask)) return false;
-            break;
-        case kRecSetArray: GX__SetArray_HLE(word(0), word(1), word(2)); break;  // HLE state only
-        case kRecSetZCompLoc: zCompLoc = static_cast<int>(word(0) & 1); break;
-        case kRecLoadTlut:
-            if (aurora::gfx::texture_replacement::tlut_mirror_active()) return false;
-            break;
-        default: break;  // texture loads (PlanLoads), XF loads, lights, fog: no HLE vertex state
-        }
-        drawFmtMask |= mask;
-        p += 5 + len;
-    }
-    return true;
-}
-
-// Part two, once the draw is deferred: its texture and TLUT loads planned in order (gx_texture.cpp: the table half,
-// the guest writes, this thread's register shadow of the maps), the plans for the worker's replay.
-// Only the marked loads (s_recLoadMarks: every texture and TLUT load, in order). The plans' bytes are left
-// uninitialized by the resize (PlanBytes): each plan writes all of its own.
-void PlanLoads(PlanBytes& plans) {
-    plans.clear();
-    for (const uint32_t p : s_recLoadMarks) {
-        const uint8_t tag = s_rec[p];
-        const uint8_t* d = s_rec.data() + p + 5;
-        const auto word = [d](uint32_t i) {
-            uint32_t w;
-            std::memcpy(&w, d + 4 * i, 4);
-            return w;
-        };
-        if (tag == kRecLoadTexObj) {
-            const size_t at = plans.size();
-            plans.resize(at + GX_HLE_TexLoadPlanBytes());
-            GX_HLE_PlanTexLoadForJob(word(0), word(1), plans.data() + at);
-        } else if (tag == kRecLoadTlut) {
-            const size_t at = plans.size();
-            plans.resize(at + GX_HLE_TlutLoadPlanBytes());
-            GX_HLE_PlanTlutLoadForJob(word(0), word(1), plans.data() + at);
-        }
-    }
-}
-
-void RunNative(CpuContext* ctx, uint32_t mdl, bool compiled) {
-    if (s_async != 0) {
-        const bool defer = s_async == 2 && GXShadowDirtyState() == 0 && GX_HLE_IdleForDeferral();
-        if (s_async == 2 && !defer) ++s_jobStats.notEligible;
-        // The replay here (below) calls the HLE directly, not through its entry thunks: take the vertex state back. A
-        // deferred draw carried on from the worker's state must not follow vertex-state rewrites made here since the
-        // last deferral (the worker does not have them): take the state back first, and the job starts from it.
-        if (GX_HLE_VertexStatePending() && (!defer || GX_HLE_VtxRewritesPending())) {
-            MaterializeVertexState(kTakeBackNativeDraw);
-        }
-        Job* job = nullptr;
-        bool carry = false;
-        if (defer) {
-            job = &Worker().Acquire();
-            carry = s_carry && GX_HLE_VertexStatePending();
-            if (!carry) {
-                job->vertexState.resize(GX_HLE_VertexStateBytes());
-                GX_HLE_SaveVertexState(job->vertexState.data());
-            }
-            job->shadow.resize(GXShadowBytes());
-            GXShadowSave(job->shadow.data());
-        }
-        s_rec.clear();
-        s_recMarks.clear();
-        s_recLoadMarks.clear();
-        s_recLastFifo = SIZE_MAX;
-        g_recOn = g_recSuppress = g_recJob = true;
-        s_recDirect = true;
-        {
-            Drawer drawer(ctx);
-            drawer.DrawResMdlDirectly(mdl, ctx->gpr[4], ctx->gpr[5], ctx->gpr[6], ctx->gpr[7], ctx->gpr[8],
-                                      ctx->gpr[9], ctx->gpr[10]);
-        }
-        s_recDirect = false;
-        g_recOn = g_recSuppress = g_recJob = false;
-        ++s_jobStats.jobs;
-        s_jobStats.bytes += s_rec.size();
-        if (defer) {
-            int zCompLoc = -1;
-            uint32_t drawFmtMask = 0;
-            if (s_carry ? ScanForCarry(zCompLoc) : MirrorVertexState(zCompLoc, drawFmtMask)) {
-                GX_HLE_EnsureFrameActive();
-                if (aurora::gx::worker::DeferredJob* aj = aurora::gx::worker::begin_deferred_job(&job->followsJob)) {
-                    s_jobStats.followsJob += job->followsJob;
-                    if (s_carry) {
-                        // The shadow's vertex fields stay stale with the vertex state (taken back with it); the rest
-                        // as the replay leaves it.
-                        GXShadowAfterDeferredDraw(zCompLoc);
-                        GX_HLE_InvalidatePublishedState();
-                    } else {
-                        GX_HLE_AfterDeferredDraw(zCompLoc, drawFmtMask);
-                    }
-                    PlanLoads(job->plans);
-                    job->rec.swap(s_rec);  // s_rec gets the slot's old buffer, cleared before the next recording
-                    job->mxcsr = MkwGetHostFpControl();  // MXCSR or FPCR (the worker applies it)
-                    job->compiled = compiled;
-                    job->carry = carry;
-                    s_jobStats.carried += carry;
-                    job->aurora = aj;
-                    if (s_carry && !carry) s_pendingFirst = Worker().Head();  // this job's sequence number
-                    Worker().Push();
-                    if (s_carry) GX_HLE_SetVertexStatePending(true);
-                    ++s_jobStats.deferred;
-                    return;
-                }
-            }
-            // Replay here, as an undeferred draw (no load planned yet), from the exact vertex state: taken back from
-            // the worker if it was stale, else the one the recording started with (undoing a partial mirror). The slot
-            // stays unpublished.
-            ++s_jobStats.mirrorFallback;
-            if (carry) {
-                MaterializeVertexState(kTakeBackNativeDraw);
-            } else {
-                GX_HLE_LoadVertexState(job->vertexState.data());
-            }
-        }
-        g_nativeDraw = compiled;
-        if (!Replay(s_rec)) s_jobStats.failed.fetch_add(1, std::memory_order_relaxed);
-        g_nativeDraw = false;
-        return;
-    }
-    g_nativeDraw = compiled;
+void RunNative(CpuContext* ctx, uint32_t mdl) {
     Drawer drawer(ctx);
     drawer.DrawResMdlDirectly(mdl, ctx->gpr[4], ctx->gpr[5], ctx->gpr[6], ctx->gpr[7], ctx->gpr[8], ctx->gpr[9],
                               ctx->gpr[10]);
-    g_nativeDraw = false;
 }
 
 // G3D_NATIVE=2: the native call recorded with every GX call suppressed, its G3DState restored, then the translated
@@ -1922,11 +1164,9 @@ void Verify(CpuContext* ctx, uint32_t mdl, ModelInfo& info) {
     Snapshot before, afterNative, afterGuest;
     before.Take();
     s_rec.clear();
-    s_recMarks.clear();
-    s_recLoadMarks.clear();
     s_recLastFifo = SIZE_MAX;
     g_recOn = g_recSuppress = true;
-    RunNative(ctx, mdl, false);
+    RunNative(ctx, mdl);
     g_recOn = g_recSuppress = false;
     RecBytes nativeRec;
     nativeRec.swap(s_rec);
@@ -1938,8 +1178,6 @@ void Verify(CpuContext* ctx, uint32_t mdl, ModelInfo& info) {
     ctx->ctr = ctr;
     ctx->lr = lr;
     s_rec.clear();
-    s_recMarks.clear();
-    s_recLoadMarks.clear();
     s_recLastFifo = SIZE_MAX;
     g_recOn = true;
     func_801A64B0_body(ctx);
@@ -1983,9 +1221,7 @@ uint32_t s_sceneChangesSeen = 0;
 std::atomic<bool> s_drawSuppressed{false};  // SetDrawSuppressed
 
 bool DrawResMdlDirectlyHook(CpuContext* ctx) {
-    // The projection the model is drawn with: what code (Brawl Online's plugin, around a HUD model's draw) left in the
-    // GX state since GXSetProjection, before the draw is recorded or deferred to the worker (gx_transform.cpp).
-    GX_HLE_SyncGuestProjection();
+    // Translated GXSetProjection + __GXSetDirtyState handle Brawl Online's guest projection edits natively.
     if (const uint32_t n = s_sceneChanges.load(std::memory_order_relaxed); n != s_sceneChangesSeen) {
         s_sceneChangesSeen = n;
         s_models.clear();
@@ -2019,7 +1255,7 @@ bool DrawResMdlDirectlyHook(CpuContext* ctx) {
         return true;  // the translated call drew it
     }
     const uint64_t recordsBefore = s_drawRecords;
-    RunNative(ctx, mdl, s_compiled);
+    RunNative(ctx, mdl);
     ++s_stats.native;
     s_stats.draws += s_drawRecords - recordsBefore;
     if (info.name.find("Stg") != std::string::npos) {
@@ -2031,30 +1267,16 @@ bool DrawResMdlDirectlyHook(CpuContext* ctx) {
 
 struct Install {
     Install() {
-        // On by default (G3D_NATIVE=0: the translated draw path; 2: verify against it). Exact: verify mode found 0
-        // mismatches over whole vanilla Training runs, 42.7 calls a frame, and a call it does not handle,
-        // or whose subtree a mod patched, runs the translated function.
         const char* v = std::getenv("G3D_NATIVE");
         s_mode = v != nullptr ? std::atoi(v) : 1;
         s_log = std::getenv("G3D_NATIVE_LOG") != nullptr;
-        if (const char* async = std::getenv("G3D_NATIVE_ASYNC")) s_async = std::atoi(async);
-        if (const char* carry = std::getenv("G3D_NATIVE_CARRY")) s_carry = carry[0] != '0';
-        if (const char* takeBack = std::getenv("G3D_NATIVE_TAKEBACK")) s_takeBackMirror = std::string(takeBack) != "wait";
-        const char* compiled = std::getenv("G3D_NATIVE_COMPILED");
-        s_compiled = compiled == nullptr || compiled[0] != '0';
-        const char* fast = std::getenv("G3D_NATIVE_FAST");
-        s_fast = fast == nullptr || fast[0] != '0';
         const char* envelope = std::getenv("G3D_NATIVE_ENVELOPE");
         s_envelope = envelope == nullptr || envelope[0] != '0';
-        const char* shape = std::getenv("G3D_NATIVE_SHAPE");
-        s_shape = shape == nullptr || shape[0] != '0';
         if (s_mode == 1 || s_mode == 2) {
             FindSubtreeGuards();
             g_mkwNativeHook[0] = DrawResMdlDirectlyHook;
-            RT_LOGF(RT_TAG_GX, "[g3dn] native nw4r g3d draws: G3D_NATIVE=%d, fast %d, compiled %d, envelope %d, shape "
-                    "%d, async %d, carry %d, %zu/%zu subtree functions guarded against mod patches\n",
-                    s_mode, s_fast ? 1 : 0, s_compiled ? 1 : 0, s_envelope ? 1 : 0, s_shape ? 1 : 0, s_async,
-                    s_carry ? 1 : 0, s_subtreeGuards.size(), std::size(kSubtree));
+            RT_LOGF(RT_TAG_GX, "[g3dn] native nw4r g3d draws: G3D_NATIVE=%d, envelope %d, %zu/%zu subtree functions guarded against mod patches\n",
+                    s_mode, s_envelope ? 1 : 0, s_subtreeGuards.size(), std::size(kSubtree));
         }
     }
 } s_install;
@@ -2064,33 +1286,21 @@ struct Install {
 void SetDrawSuppressed(bool suppressed) { s_drawSuppressed.store(suppressed, std::memory_order_relaxed); }
 }  // namespace g3dn
 
-// gx_internal.h GX_HLE_MaterializeIfPending's slow path (the vertex-state carry).
-extern "C" void GX_HLE_MaterializeVertexStateSlow(int reason) { g3dn::MaterializeVertexState(reason); }
-
 extern "C" void GXClearCompiledDisplayLists();  // Aurora GXDispList.cpp
 
-// Called on every scene the game reports entering (wii_remote_input.cpp NoteGameReport, from OSReport's "a -> b"
-// lines): the previous scene's models and display lists are gone, so their cached forms go too.
+// Called on every scene change: drop cached per-model names and compiled guest display lists.
 void G3dNativeNoteScene() {
     if (g_mkwNativeHook[0] == nullptr) return;
     g3dn::s_sceneChanges.fetch_add(1, std::memory_order_relaxed);
     GXClearCompiledDisplayLists();
-    GX__ClearShapeDisplayLists_G3D();
 }
 
 // Called by the fps log (vi.cpp, NSMBW_LOG_FPS) every window of `frames` presented frames.
 void G3dCalcLogStats(double frames);  // g3d_calc.cpp: the calc natives' counters
 
-extern "C" void GX_HLE_LogRawBeginStats(double frames);  // gx_fifo.cpp: immediate-mode begins on the raw path
-extern "C" void GX_HLE_LogTexPlanStats(double frames);   // gx_texture.cpp: deferred draws' texture plans
-extern "C" void GX_HLE_LogListImageStats(double frames);  // gx_dl.cpp: the take-back mirror's list writes
-
 void G3dNativeLogStats(double frames) {
     using g3dn::s_stats;
     G3dCalcLogStats(frames);
-    GX_HLE_LogRawBeginStats(frames);
-    GX_HLE_LogTexPlanStats(frames);
-    GX_HLE_LogListImageStats(frames);
     if (g_mkwNativeHook[0] == nullptr || frames <= 0) return;
     std::string declined;
     for (int i = 1; i < g3dn::kNumDecline; ++i)
@@ -2104,37 +1314,4 @@ void G3dNativeLogStats(double frames) {
             s_stats.verifiedBad / frames, declined.empty() ? " none" : declined.c_str(), s_stats.draws / frames,
             s_stats.stageCalls / frames, s_stats.stageDraws / frames, s_stats.declinedDraws / frames);
     s_stats = {};
-    if (g3dn::s_async != 0) {
-        g3dn::JobStats& j = g3dn::s_jobStats;
-        const uint64_t events = j.events.exchange(0), failed = j.failed.exchange(0), dirty = j.leftoverDirty.exchange(0);
-        RT_LOGF(RT_TAG_VI, "g3d native jobs (G3D_NATIVE_ASYNC=%d): %.1f/frame (%.1f deferred to the draw worker, %.1f "
-                "not eligible, %.1f mirror fallback), %.0f recorded bytes and %.0f events per job, %.1f/frame failed to "
-                "replay, %.2f/frame left dirty state, %.2f/frame waits for a free job slot, %.1f/frame following the "
-                "previous job\n",
-                g3dn::s_async, j.jobs / frames, j.deferred / frames, j.notEligible / frames, j.mirrorFallback / frames,
-                j.jobs ? double(j.bytes) / j.jobs : 0.0, j.jobs ? double(events) / j.jobs : 0.0, failed / frames,
-                dirty / frames, j.slotWaits / frames, j.followsJob / frames);
-        j.jobs = j.bytes = j.deferred = j.notEligible = j.mirrorFallback = j.slotWaits = j.followsJob = 0;
-        if (g3dn::s_async == 2 && g3dn::s_carry) {
-            RT_LOGF(RT_TAG_VI, "g3d native vertex-state carry (take-back %s): %.1f/frame jobs carried, %.2f/frame taken "
-                    "back by the game thread, %.2f/frame jobs mirrored then, %.2f/frame waits for the worker, %.4f "
-                    "ms/frame waiting\n",
-                    g3dn::s_takeBackMirror ? "mirror" : "wait", j.carried / frames, j.materialized / frames,
-                    j.takeBackMirrored / frames, j.materializeWaits / frames, j.materializeWaitNanos / frames / 1e6);
-            j.carried = j.materialized = j.materializeWaits = j.materializeWaitNanos = j.takeBackMirrored = 0;
-            std::string by;
-            for (int i = 0; i < 8; ++i) {
-                if (j.takeBackBy[i] == 0) continue;
-                char part[64];
-                std::snprintf(part, sizeof part, "%s%s %.2f", by.empty() ? "" : ", ", g3dn::kTakeBackNames[i],
-                              j.takeBackBy[i] / frames);
-                by += part;
-                j.takeBackBy[i] = 0;
-            }
-            RT_LOGF(RT_TAG_VI, "g3d native carry rewrites: %.1f/frame draws with no take-back, %.2f/frame take-backs "
-                    "putting rewrites back; taken back at: %s\n",
-                    GX_HLE_TakeVtxRewriteDraws() / frames, j.takeBackRewrites / frames, by.empty() ? "none" : by.c_str());
-            j.takeBackRewrites = 0;
-        }
-    }
 }

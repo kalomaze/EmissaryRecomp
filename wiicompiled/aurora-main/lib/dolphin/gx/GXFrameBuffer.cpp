@@ -7,6 +7,7 @@ namespace aurora::gx::fifo { extern float g_spmScreenWiden; }
 #include "../../gfx/tex_copy_conv.hpp"
 #include "../../gfx/efb_ram_copy.hpp"
 #include "../../gfx/texture.hpp"
+#include "../../gx/command_processor.hpp"
 #include "../../gx/fifo.hpp"
 #include "../../internal.hpp"
 #include "../../window.hpp"
@@ -414,36 +415,45 @@ void GXSetCopyClear(GXColor color, u32 depth) {
 }
 
 void GXSetCopyFilter(GXBool aa, u8 sample_pattern[12][2], GXBool vf, u8 vfilter[7]) {
-  aurora::gx::worker::sync();
-  g_gxState.copyFilterAa = aa;
-  g_gxState.copyFilterVf = vf;
-  if (sample_pattern) {
-    for (size_t i = 0; i < g_gxState.copyFilterSamplePattern.size(); ++i) {
-      g_gxState.copyFilterSamplePattern[i][0] = sample_pattern[i][0];
-      g_gxState.copyFilterSamplePattern[i][1] = sample_pattern[i][1];
-    }
-  }
-  if (vfilter) {
-    for (size_t i = 0; i < g_gxState.copyFilterVFilter.size(); ++i) {
-      g_gxState.copyFilterVFilter[i] = vfilter[i];
-    }
-  }
-
+  std::array<std::array<u8, 2>, 12> samples{};
+  const bool hasSamples = sample_pattern != nullptr;
   if (!aa) {
-    for (auto& sample : g_gxState.copyFilterSamplePattern) {
+    for (auto& sample : samples) {
       sample = {6, 6};
     }
-  }
-  if (!vf) {
-    g_gxState.copyFilterVFilter = {0, 0, 21, 22, 21, 0, 0};
+  } else if (hasSamples) {
+    for (size_t i = 0; i < samples.size(); ++i) {
+      samples[i][0] = sample_pattern[i][0];
+      samples[i][1] = sample_pattern[i][1];
+    }
   }
 
-  GX_WRITE_RAS_REG(pack_copy_filter_samples(0x01, g_gxState.copyFilterSamplePattern, 0));
-  GX_WRITE_RAS_REG(pack_copy_filter_samples(0x02, g_gxState.copyFilterSamplePattern, 6));
-  GX_WRITE_RAS_REG(pack_copy_filter_samples(0x03, g_gxState.copyFilterSamplePattern, 12));
-  GX_WRITE_RAS_REG(pack_copy_filter_samples(0x04, g_gxState.copyFilterSamplePattern, 18));
-  GX_WRITE_RAS_REG(pack_copy_filter0(g_gxState.copyFilterVFilter));
-  GX_WRITE_RAS_REG(pack_copy_filter1(g_gxState.copyFilterVFilter));
+  std::array<u8, 7> filter{};
+  const bool hasFilter = vfilter != nullptr;
+  if (!vf) {
+    filter = {0, 0, 21, 22, 21, 0, 0};
+  } else if (hasFilter) {
+    for (size_t i = 0; i < filter.size(); ++i) {
+      filter[i] = vfilter[i];
+    }
+  }
+
+  aurora::gx::worker::run_ordered([aa, vf, hasSamples, samples, hasFilter, filter] {
+    g_gxState.copyFilterAa = aa;
+    g_gxState.copyFilterVf = vf;
+    if (!aa || hasSamples) {
+      g_gxState.copyFilterSamplePattern = samples;
+    }
+    if (!vf || hasFilter) {
+      g_gxState.copyFilterVFilter = filter;
+    }
+    aurora::gx::fifo::apply_bp_word(pack_copy_filter_samples(0x01, g_gxState.copyFilterSamplePattern, 0));
+    aurora::gx::fifo::apply_bp_word(pack_copy_filter_samples(0x02, g_gxState.copyFilterSamplePattern, 6));
+    aurora::gx::fifo::apply_bp_word(pack_copy_filter_samples(0x03, g_gxState.copyFilterSamplePattern, 12));
+    aurora::gx::fifo::apply_bp_word(pack_copy_filter_samples(0x04, g_gxState.copyFilterSamplePattern, 18));
+    aurora::gx::fifo::apply_bp_word(pack_copy_filter0(g_gxState.copyFilterVFilter));
+    aurora::gx::fifo::apply_bp_word(pack_copy_filter1(g_gxState.copyFilterVFilter));
+  });
   __gx->bpSent = 0;
 }
 
@@ -771,11 +781,12 @@ static void copy_tex_decoded(void* dest, GXBool clear) {
 }
 
 void GXClearBoundingBox() {
-  aurora::gx::worker::sync();
-  g_gxState.boundingBox = {1023, 0, 1023, 0};
-  g_spmBBoxArmed = 1;
-  GX_WRITE_RAS_REG(0x550003FFu);
-  GX_WRITE_RAS_REG(0x560003FFu);
+  aurora::gx::worker::run_ordered([] {
+    g_gxState.boundingBox = {1023, 0, 1023, 0};
+    g_spmBBoxArmed = 1;
+    aurora::gx::fifo::apply_bp_word(0x550003FFu);
+    aurora::gx::fifo::apply_bp_word(0x560003FFu);
+  });
   __gx->bpSent = 0;
 }
 

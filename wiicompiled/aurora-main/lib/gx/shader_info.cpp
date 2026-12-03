@@ -556,10 +556,6 @@ static u32 line_texcoord_mask() noexcept {
 }
 
 namespace {
-// Largest possible staged prefix: scalar head (80) + line/point block (16) + projection matrix + every matrix the uncompacted layout can hold.
-constexpr size_t kStagedUniformBytes =
-    96 + sizeof(Mat4x4<float>) + sizeof(Mat3x4<float>) * (MaxPostexMtx + MaxPnMtx);
-
 // The host viewport always receives the normalized GX depth window (render_pass_impl clamps to minDepth <= maxDepth).
 //
 // Folds the near/far depth correction the vertex shader used to apply per-vertex directly into the
@@ -594,81 +590,87 @@ UniformRanges build_uniform(const ShaderInfo& info, u32 vtxStart, const BindGrou
   const u32 currentPostexSlot = std::min<u32>(g_gxState.currentPnMtx, MaxPostexMtx - 1);
   const u32 currentNrmSlot = std::min<u32>(g_gxState.currentPnMtx, MaxPnMtx - 1);
 
-  // The mapped uniform range lives in write-combine memory, which wants long sequential stores.
-  alignas(16) std::array<uint8_t, kStagedUniformBytes> staged;
-  size_t stagedSize = 0;
-  const auto stage = [&](const void* data, size_t size) noexcept {
-    std::memcpy(staged.data() + stagedSize, data, size);
-    stagedSize += size;
+  // g_uniforms is cached host RAM (g_uniformArenas), so emit sequentially straight into buf without
+  // staging through a stack array or per-field ByteBuffer::resize checks.
+  uint8_t* const base = buf.data();
+  uint8_t* dst = base;
+  const auto emit_bytes = [&](const void* data, size_t size) noexcept {
+    std::memcpy(dst, data, size);
+    dst += size;
   };
-  const auto stage_u32 = [&](u32 value) noexcept { stage(&value, sizeof(value)); };
-  const auto stage_f32 = [&](f32 value) noexcept { stage(&value, sizeof(value)); };
+  const auto emit = [&]<typename T>(const T& value) noexcept {
+    std::memcpy(dst, &value, sizeof(T));
+    dst += sizeof(T);
+  };
 
-  stage_u32(vtxStart);
+  emit(vtxStart);
   // With a compacted position region the live matrix is uploaded to slot 0, so every `postex_mtx[in_pnmtxidx]` / `nrm_mtx[in_pnmtxidx]` read has to resolve to 0 as well.
-  stage_u32(layout.absolutePosRegion ? g_gxState.currentPnMtx : 0u);
-  stage_f32(g_gxState.renderViewport.width);
-  stage_f32(g_gxState.renderViewport.height);
-  stage_f32(g_gxState.logicalViewport.width);
-  stage_f32(g_gxState.logicalViewport.height);
-  std::memset(staged.data() + stagedSize, 0, 8); // pad
-  stagedSize += 8;
+  emit(static_cast<u32>(layout.absolutePosRegion ? g_gxState.currentPnMtx : 0u));
+  emit(g_gxState.renderViewport.width);
+  emit(g_gxState.renderViewport.height);
+  emit(g_gxState.logicalViewport.width);
+  emit(g_gxState.logicalViewport.height);
+  std::memset(dst, 0, 8); // pad
+  dst += 8;
   for (const auto& vaRange : ranges.vaRanges) {
-    stage_u32(vaRange.offset);
+    emit(vaRange.offset);
   }
-  if (info.lineMode != 0) {
+  if (info.lineMode != 0) UNLIKELY {
     if (info.lineMode == 3) { // GX_POINTS
-      stage_f32(static_cast<f32>(g_gxState.pointSize) / 6.f);
-      stage_f32(1.0f);
-      stage_f32(tex_offset(g_gxState.pointTexOffset));
-      stage_u32(point_texcoord_mask());
+      emit(static_cast<f32>(g_gxState.pointSize) / 6.f);
+      emit(1.0f);
+      emit(tex_offset(g_gxState.pointTexOffset));
+      emit(point_texcoord_mask());
     } else { // GX_LINES / GX_LINESTRIP
-      stage_f32(static_cast<f32>(g_gxState.lineWidth) / 6.f);
-      stage_f32(g_gxState.lineHalfAspect ? 0.5f : 1.f);
-      stage_f32(tex_offset(g_gxState.lineTexOffset));
-      stage_u32(line_texcoord_mask());
+      emit(static_cast<f32>(g_gxState.lineWidth) / 6.f);
+      emit(g_gxState.lineHalfAspect ? 0.5f : 1.f);
+      emit(tex_offset(g_gxState.lineTexOffset));
+      emit(line_texcoord_mask());
     }
   }
-  const size_t projectionOffset = stagedSize;
+  const size_t projectionOffset = static_cast<size_t>(dst - base);
   const Mat4x4<float> effectiveProj = effective_projection();
-  stage(&effectiveProj, sizeof(effectiveProj));
+  emit(effectiveProj);
 
-  const size_t positionOffset = stagedSize;
+  const size_t positionOffset = static_cast<size_t>(dst - base);
   for (u32 i = 0; i < layout.postexCount; ++i) {
     const u32 slot =
         layout.postexSlots[i] == UniformMatrixLayout::kCurrentPnMtx ? currentPostexSlot
                                                                     : layout.postexSlots[i];
-    stage(slot < MaxPnMtx ? &g_gxState.pnMtx[slot].pos : &g_gxState.texMtxs[slot - MaxPnMtx],
-          sizeof(Mat3x4<float>));
+    emit_bytes(slot < MaxPnMtx ? &g_gxState.pnMtx[slot].pos : &g_gxState.texMtxs[slot - MaxPnMtx],
+               sizeof(Mat3x4<float>));
   }
 
-  const size_t normalOffset = stagedSize;
+  const size_t normalOffset = static_cast<size_t>(dst - base);
   for (u32 i = 0; i < layout.nrmCount; ++i) {
     const u32 slot = layout.nrmSlots[i] == UniformMatrixLayout::kCurrentPnMtx ? currentNrmSlot
                                                                              : layout.nrmSlots[i];
-    stage(&g_gxState.pnMtx[slot].nrm, sizeof(Mat3x4<float>));
+    emit_bytes(&g_gxState.pnMtx[slot].nrm, sizeof(Mat3x4<float>));
   }
-  buf.append(staged.data(), stagedSize);
 
   const auto loadsTevRegs = info.loadsTevRegRgb | info.loadsTevRegAlpha;
-  for (int i = 0; i < loadsTevRegs.size(); ++i) {
-    if (loadsTevRegs.test(i)) {
-      buf.append(g_gxState.colorRegs[i]);
+  if (loadsTevRegs.any()) {
+    for (int i = 0; i < loadsTevRegs.size(); ++i) {
+      if (loadsTevRegs.test(i)) {
+        emit(g_gxState.colorRegs[i]);
+      }
     }
   }
   if (info.lightingEnabled) {
     // Sanitizing and normalizing light directions is substantially more expensive than copying the uniform data, while lights normally remain unchanged across many draws.
     static_assert(sizeof(g_gxState.lights) == 80 * GX::MaxLights);
-    if (g_gxState.preparedLightsDirty) {
-      for (size_t i = 0; i < g_gxState.preparedLights.size(); ++i) {
-        g_gxState.preparedLights[i] = prepare_shader_light(g_gxState.lights[i]);
+    if (u8 dirty = g_gxState.preparedLightsDirtyMask; dirty != 0) UNLIKELY {
+      while (dirty != 0) {
+        const unsigned idx = static_cast<unsigned>(__builtin_ctz(dirty));
+        dirty &= static_cast<u8>(dirty - 1);
+        g_gxState.preparedLights[idx] = prepare_shader_light(g_gxState.lights[idx]);
       }
-      g_gxState.preparedLightsDirty = false;
+      g_gxState.preparedLightsDirtyMask = 0;
     }
-    buf.append(g_gxState.preparedLights);
+    emit_bytes(g_gxState.preparedLights.data(), sizeof(g_gxState.preparedLights));
     // Light state for all channels
     for (int i = 0; i < 4; ++i) {
-      buf.append<u32>(g_gxState.colorChannelState[i].lightMask.to_ulong());
+      emit(static_cast<u32>(g_gxState.colorChannelState[i].lightMask.to_ulong()));
     }
   }
   for (int i = 0; i < info.sampledColorChannels.size(); ++i) {
@@ -678,62 +680,69 @@ UniformRanges build_uniform(const ShaderInfo& info, u32 vtxStart, const BindGrou
     const auto& ccc = g_gxState.colorChannelConfig[i];
     const auto& ccs = g_gxState.colorChannelState[i];
     if (ccc.lightingEnabled && ccc.ambSrc == GX_SRC_REG) {
-      buf.append(ccs.ambColor);
+      emit(ccs.ambColor);
     }
     if (ccc.matSrc == GX_SRC_REG) {
-      buf.append(ccs.matColor);
+      emit(ccs.matColor);
     }
     const auto& ccca = g_gxState.colorChannelConfig[i + GX_ALPHA0];
     const auto& ccsa = g_gxState.colorChannelState[i + GX_ALPHA0];
     if (ccca.lightingEnabled && ccca.ambSrc == GX_SRC_REG) {
-      buf.append(ccsa.ambColor);
+      emit(ccsa.ambColor);
     }
     if (ccca.matSrc == GX_SRC_REG) {
-      buf.append(ccsa.matColor);
+      emit(ccsa.matColor);
     }
   }
-  for (int i = 0; i < info.sampledKColors.size(); ++i) {
-    if (info.sampledKColors.test(i)) {
-      buf.append(g_gxState.kcolors[i]);
+  if (info.sampledKColors.any()) {
+    for (int i = 0; i < info.sampledKColors.size(); ++i) {
+      if (info.sampledKColors.test(i)) {
+        emit(g_gxState.kcolors[i]);
+      }
     }
   }
   if (info.usesPTTexMtx.any()) {
-    for (int i = 0; i < info.usesPTTexMtx.size(); ++i) {
-      buf.append(g_gxState.ptTexMtxs[i]);
-    }
+    emit_bytes(g_gxState.ptTexMtxs.data(), sizeof(g_gxState.ptTexMtxs));
   }
   if (info.usesFog) {
-    buf.append(fog_uniform());
+    emit(fog_uniform());
   }
   if (info.usedIndTexMtxs.any()) {
     for (int i = 0; i < MaxIndTexMtxs; ++i) {
       const auto& mtx = g_gxState.indTexMtxs[i];
-      buf.append(Vec4<s32>{indirect_matrix_mantissa(mtx.mtx.m0.x), indirect_matrix_mantissa(mtx.mtx.m0.y),
-                           indirect_matrix_mantissa(mtx.mtx.m1.x), indirect_matrix_mantissa(mtx.mtx.m1.y)});
-      buf.append(Vec4<s32>{indirect_matrix_mantissa(mtx.mtx.m2.x), indirect_matrix_mantissa(mtx.mtx.m2.y),
-                           indirect_matrix_shift(mtx.scaleExp), 0});
+      emit(Vec4<s32>{mtx.rawMantissa[0][0], mtx.rawMantissa[0][1],
+                     mtx.rawMantissa[1][0], mtx.rawMantissa[1][1]});
+      emit(Vec4<s32>{mtx.rawMantissa[2][0], mtx.rawMantissa[2][1],
+                     indirect_matrix_shift(mtx.scaleExp), 0});
     }
   }
-  for (int i = 0; i < info.sampledTexCoords.size(); ++i) {
-    if (info.sampledTexCoords.test(i)) {
-      buf.append(texcoord_scale(g_gxState.texCoordScales[i]));
+  if (u32 tcMask = static_cast<u32>(info.sampledTexCoords.to_ulong()); tcMask != 0) {
+    while (tcMask != 0) {
+      const unsigned i = static_cast<unsigned>(__builtin_ctz(tcMask));
+      tcMask &= tcMask - 1;
+      emit(texcoord_scale(g_gxState.texCoordScales[i]));
     }
   }
-  for (int i = 0; i < info.sampledTextures.size(); ++i) {
-    if (!info.sampledTextures.test(i)) {
-      continue;
+  if (u32 texMask = static_cast<u32>(info.sampledTextures.to_ulong()); texMask != 0) {
+    while (texMask != 0) {
+      const unsigned i = static_cast<unsigned>(__builtin_ctz(texMask));
+      texMask &= texMask - 1;
+      const auto& tex = get_texture(static_cast<GXTexMapID>(i));
+      emit(texture_size_bias(tex));
     }
-    const auto& tex = get_texture(static_cast<GXTexMapID>(i));
-    // CHECK(tex, "unbound texture {}", i);
-    buf.append(texture_size_bias(tex));
   }
-  if (info.zFreeze) {
+  if (info.zFreeze) UNLIKELY {
     // Same z correction effective_projection() folds into ubuf.proj, applied to the reference plane.
     const auto& vp = g_gxState.renderViewport;
     const bool flip = (vp.znear <= vp.zfar) == UseReversedZ;
     resolve_zfreeze_plane();
     const auto& p = g_gxState.zFreezePlane;
-    buf.append(flip ? Vec4<float>{-p.x(), -p.y(), -p.z(), 0.f} : Vec4<float>{p.x(), p.y(), p.z() + 1.f, 0.f});
+    emit(flip ? Vec4<float>{-p.x(), -p.y(), -p.z(), 0.f} : Vec4<float>{p.x(), p.y(), p.z() + 1.f, 0.f});
+  }
+  const size_t written = static_cast<size_t>(dst - base);
+  CHECK(written <= range.size, "build_uniform overrun: {} > {}", written, range.size);
+  if (written < range.size) {
+    std::memset(dst, 0, range.size - written);
   }
 
   if (!perspective || frame_interpolation_fps() == 0) {

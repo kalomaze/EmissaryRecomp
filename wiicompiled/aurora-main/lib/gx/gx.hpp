@@ -216,6 +216,7 @@ struct AlphaCompare {
 static_assert(std::has_unique_object_representations_v<AlphaCompare>);
 struct IndTexMtxInfo {
   Mat3x2<float> mtx;
+  s32 rawMantissa[3][2]{};
   s8 scaleExp = 0;
   // Accumulated adjScale bits from BP registers (2 bits per row, 3 rows)
   u8 adjScaleRaw = 0;
@@ -286,7 +287,14 @@ struct AttrArray {
   u32 size;
   u8 stride;
   bool le = true;
+  bool guestSized = false; // true for hardware CP 0xA0..0xAF (upload range derived from draw indices)
+  u32 uploadedSize = 0;    // byte extent currently staged in cachedRange
   gfx::Range cachedRange;
+};
+struct TmemTlutSlot {
+  const void* data = nullptr;
+  u16 numEntries = 0;
+  u32 revision = 0;
 };
 inline bool operator==(const AttrArray& lhs, const AttrArray& rhs) {
   return lhs.data == rhs.data && lhs.size == rhs.size && lhs.stride == rhs.stride && lhs.le == rhs.le;
@@ -346,11 +354,17 @@ struct GXState {
   std::array<Light, GX::MaxLights> lights;
   // Light direction sanitization/normalization is independent of the draw.
   std::array<Light, GX::MaxLights> preparedLights;
-  bool preparedLightsDirty = true;
+  u8 preparedLightsDirtyMask = 0xFFu;
   std::array<TevStage, MaxTevStages> tevStages;
   std::array<gfx::TextureBind, MaxTextures> textures;
   std::array<GXTexObj_, MaxTextures> loadedTextures;
+  u8 texMapDirtyMask = 0xFFu;
+  bool anySpmMarkerBound = false;
   std::array<GXTlutObj_, MaxTluts> loadedTluts;
+  std::array<TmemTlutSlot, 1024> tmemTluts;
+  u64 tlutLoadRevision = 1;
+  u32 copyDstPhys = 0;
+  u32 copyDstStride = 0;
   AuroraViewportPolicy viewportPolicy = AURORA_VIEWPORT_FIT;
   gfx::Viewport logicalViewport{0.f, 0.f, 640.f, 480.f, 0.f, 1.f};
   gfx::Viewport renderViewport{0.f, 0.f, 640.f, 480.f, 0.f, 1.f};
@@ -465,7 +479,13 @@ struct GXState {
   // For state that another register bank writes behind the XF cache's back.
   void invalidateXfReg(u32 reg) { xfRegCacheValid[reg >> 6] &= ~(u64{1} << (reg & 63)); }
 
-  void clearVtxSizeCache() { lastVtxFmt = GX_MAX_VTXFMT; }
+  std::array<u64, GX_MAX_VTXFMT> cachedVtxLayoutHash{};
+  u8 cachedVtxLayoutMask = 0;
+
+  void clearVtxSizeCache() {
+    lastVtxFmt = GX_MAX_VTXFMT;
+    cachedVtxLayoutMask = 0;
+  }
 };
 extern GXState g_gxState;
 // Brings g_gxState.zFreezePlane up to date with the draws captured since the last call (command_processor.cpp).
@@ -540,11 +560,15 @@ static inline bool copy_texture_format_compatible(GXTexFmt copyFmt, u32 sampleFm
 
   switch (copyFmt) {
   case GX_CTF_R4:
+  case GX_CTF_Z4:
     return sampleFmt == GX_TF_I4;
   case GX_CTF_R8:
   case GX_CTF_G8:
   case GX_CTF_B8:
   case GX_CTF_A8:
+  case GX_TF_Z8:
+  case GX_CTF_Z8M:
+  case GX_CTF_Z8L:
     return sampleFmt == GX_TF_I8 || sampleFmt == GX_TF_A8;
   case GX_CTF_RA4:
     return sampleFmt == GX_TF_IA4;
@@ -552,6 +576,7 @@ static inline bool copy_texture_format_compatible(GXTexFmt copyFmt, u32 sampleFm
   case GX_CTF_RG8:
   case GX_CTF_GB8:
   case GX_TF_Z16:
+  case GX_CTF_Z16L:
     return sampleFmt == GX_TF_IA8;
   case GX_CTF_YUVA8:
     return sampleFmt == GX_TF_RGBA8;

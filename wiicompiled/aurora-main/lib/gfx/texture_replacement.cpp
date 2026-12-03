@@ -751,13 +751,13 @@ bool dump_editable_texture_dds(const RuntimeTextureKey& key, const GXTexObj_& ob
 }
 
 bool report_missing_key(const RuntimeTextureKey& key, const GXTexObj_& obj, const GXTlutObj_* tlut) noexcept {
+  if (!g_config.allowTextureDumps) {
+    return false;
+  }
   if (!s_reportedMisses.insert(key).second) {
     return false;
   }
-
-  if (g_config.allowTextureDumps) {
-    dump_editable_texture_dds(key, obj, tlut);
-  }
+  dump_editable_texture_dds(key, obj, tlut);
   return true;
 }
 
@@ -869,7 +869,7 @@ void load_tlut(const GXTlutObj* obj, uint32_t idx) noexcept {
 std::optional<TextureHandle> find_replacement(const GXTexObj_& obj, const GXTlutObj_* tlut) noexcept {
   ZoneScoped;
 
-  if (!g_config.allowTextureReplacements) {
+  if (!g_config.allowTextureReplacements || !s_tlutMirrorNeeded) {
     return std::nullopt;
   }
 
