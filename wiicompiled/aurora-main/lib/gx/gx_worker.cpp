@@ -457,10 +457,17 @@ void thread_main() {
 thread_local uint64_t t_streamEvents = 0;
 thread_local uint64_t t_streamEventsAtJob = ~uint64_t{0};
 
+// Out of line: taking a batch (the free ring, a draw worker's locked pool, an allocation) is once per flush, and inlined
+// it gave every item's open_batch a frame of saved registers.
+[[gnu::noinline, gnu::cold]] Batch& open_new_batch() {
+  g_open = take_free();
+  return *g_open;
+}
+
 Batch& open_batch() {
   ++t_streamEvents;
-  if (!g_open)
-    g_open = take_free();
+  if (!g_open) [[unlikely]]
+    return open_new_batch();
   return *g_open;
 }
 
