@@ -42,7 +42,13 @@ void VI_HLE_DisplayReport(char* out, size_t size, bool reset);
 // Rollback (BRAWL_RESIM_LIGHT_LAST): while set, GXCopyDisp clears the EFB but leaves the display copy holding the image
 // already in it, which the next present shows.
 void VI_HLE_SetKeepDisplayCopy(bool keep);
-bool VI_HLE_KeepDisplayCopy();void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros);
+bool VI_HLE_KeepDisplayCopy();
+// Light rollback re-runs (brawl_online_core.cpp SetResimulating): a batch of re-runs draws no models. Begin at the
+// batch's start; GX__CopyDisp asks LightResimKeepsCopy at each display copy: the batch's first copy (the last real
+// frame's picture) goes through, later ones and the real frame's after the batch keep the display copy, so the frame
+// after a rollback shows that picture instead of one drawn without models.
+void VI_HLE_BeginLightResim();
+bool VI_HLE_LightResimKeepsCopy();void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros);
 void Audio_HLE_Poll(CpuContext* ctx);
 // Deferred twin of Audio_HLE_Poll for the long host waits that already service
 // retraces and alarms (the VI retrace pacing loop, the Aurora frame-worker wait

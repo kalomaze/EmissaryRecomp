@@ -449,6 +449,7 @@ bool create_window(AuroraBackend backend) {
       SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, SDL_GetError());
   TRY(SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, flags), "Failed to set {}: {}",
       SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, SDL_GetError());
+  gpu::load_custom_vulkan_driver();
   g_window = SDL_CreateWindowWithProperties(props);
   if (g_window == nullptr) {
     Log.error("Failed to create window: {}", SDL_GetError());

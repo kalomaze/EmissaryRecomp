@@ -17,7 +17,53 @@
 #include <pwd.h>
 #endif
 
+#if defined(__ANDROID__)
+#include <fstream>
+#include <string>
+#endif
+
 namespace RuntimePlatform {
+
+#if defined(__ANDROID__)
+namespace {
+// The app's directories when WIICOMPILED_RUNTIME_DIR / WIICOMPILED_DATA_DIR don't reach this
+// library: under a native bridge (an arm64 build on an x86_64 device, through Android's ARM
+// translation) the translated code has its own copy of the environment, which the activity's
+// Os.setenv never changes. The package name (the process name, /proc/self/cmdline) gives the same
+// directories Context.getFilesDir() and getExternalFilesDir(null) return for user 0.
+std::string AndroidPackageName() {
+    std::ifstream cmdline("/proc/self/cmdline", std::ios::binary);
+    std::string name;
+    std::getline(cmdline, name, '\0');
+    if (const auto colon = name.find(':'); colon != std::string::npos) {
+        name.resize(colon);  // a ":process" suffix
+    }
+    return name;
+}
+
+std::filesystem::path AndroidAppDirectory(const char* variable, bool external) {
+    if (const char* directory = std::getenv(variable); directory && *directory) {
+        return std::filesystem::path(directory);
+    }
+    const std::string package = AndroidPackageName();
+    if (package.empty()) {
+        return {};
+    }
+    const std::filesystem::path internal = std::filesystem::path("/data/user/0") / package / "files";
+    if (!external) {
+        return internal / "runtime";
+    }
+    // The app keeps its data in internal storage (files/data) once that folder exists: what
+    // tools/android/device.ps1 fills over `adb exec-in run-as` on a phone without root, where files
+    // adb pushes to the external folder stay the shell's (GameActivity.dataDir, the same rule).
+    std::error_code ec;
+    if (std::filesystem::is_directory(internal / "data", ec)) {
+        return internal / "data";
+    }
+    return std::filesystem::path("/storage/emulated/0/Android/data") / package / "files";
+}
+}  // namespace
+#endif
 
 std::optional<std::filesystem::path> ExecutablePath() noexcept {
 #if defined(_WIN32)
@@ -77,8 +123,8 @@ std::optional<std::filesystem::path> ExecutableDirectory() noexcept {
     // The game is a library inside an APK, so there is no executable directory. The app unpacks
     // the files a desktop build keeps beside its executable (DSP ROM, pipeline cache, Wii
     // bootstrap NAND, CA bundle) and names that directory before SDL starts the game.
-    if (const char* directory = std::getenv("WIICOMPILED_RUNTIME_DIR"); directory && *directory) {
-        return std::filesystem::path(directory);
+    if (auto directory = AndroidAppDirectory("WIICOMPILED_RUNTIME_DIR", false); !directory.empty()) {
+        return directory;
     }
     return std::nullopt;
 #else
@@ -119,8 +165,8 @@ std::filesystem::path ApplicationDataDirectory(std::string_view applicationName)
     // The app's own storage (its external files directory, which a PC can reach over USB) already
     // belongs to this game alone, so it is used as-is rather than gaining an application subfolder.
     (void)applicationName;
-    if (const char* directory = std::getenv("WIICOMPILED_DATA_DIR"); directory && *directory) {
-        return std::filesystem::path(directory);
+    if (auto directory = AndroidAppDirectory("WIICOMPILED_DATA_DIR", true); !directory.empty()) {
+        return directory;
     }
 #else
     if (const char* xdgDataHome = std::getenv("XDG_DATA_HOME"); xdgDataHome && *xdgDataHome) {

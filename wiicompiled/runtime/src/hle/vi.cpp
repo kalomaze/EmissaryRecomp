@@ -22,6 +22,9 @@
 #include "platform/host_platform.h"
 #include "runtime_log.h"
 #include "ppc_interpreter.h"
+#if defined(__ANDROID__)
+#include "android_perf_hint.h"
+#endif
 
 #include <dolphin/gx/GXAurora.h>
 #include <dolphin/vi.h>
@@ -462,6 +465,21 @@ bool VI_HLE_PresentSuppressed() { return s_presentSuppressed.load(std::memory_or
 static std::atomic<bool> s_keepDisplayCopy{false};
 void VI_HLE_SetKeepDisplayCopy(bool keep) { s_keepDisplayCopy.store(keep, std::memory_order_relaxed); }
 bool VI_HLE_KeepDisplayCopy() { return s_keepDisplayCopy.load(std::memory_order_relaxed); }
+// 0: no light batch; 1: the batch's first display copy is still to come; 2: keep copies until the real frame's.
+static std::atomic<int> s_lightResimCopies{0};
+void VI_HLE_BeginLightResim() { s_lightResimCopies.store(1, std::memory_order_relaxed); }
+bool VI_HLE_LightResimKeepsCopy() {
+    const int state = s_lightResimCopies.load(std::memory_order_relaxed);
+    if (state == 1) {
+        s_lightResimCopies.store(2, std::memory_order_relaxed);
+        return false;
+    }
+    if (state == 2) {
+        if (!VI_HLE_PresentSuppressed()) s_lightResimCopies.store(0, std::memory_order_relaxed);  // the real frame's copy
+        return true;
+    }
+    return false;
+}
 namespace {
 
 // Frames the guest actually handed to the presenter (an XFB was ready).
@@ -1198,6 +1216,20 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace, bool atDisplayCo
         s_lastDvd = dvdTotal;
         s_lastDvdReads = dvdReads;
         const Clock::time_point now = Clock::now();
+#if defined(__ANDROID__)
+        {
+            // Android's performance hints (android_perf_hint.cpp): the frame's work, less the deterministic clock's
+            // sleeps inside it (an online match's pacing), against a 60 Hz frame.
+            static uint64_t s_lastPacingNs = 0;
+            const uint64_t pacingNs = DetClock::PacingNanoseconds();
+            if (s_lastEnd != Clock::time_point{}) {
+                const int64_t work = std::chrono::duration_cast<std::chrono::nanoseconds>(paceStart - s_lastEnd).count() -
+                                     static_cast<int64_t>(pacingNs - s_lastPacingNs);
+                AndroidPerfHint::ReportFrame(work, 16'683'333);
+            }
+            s_lastPacingNs = pacingNs;
+        }
+#endif
         if (s_lastEnd != Clock::time_point{}) {
             const double frame = ms(now - s_lastEnd);
             if (now - s_windowStart > std::chrono::minutes(1)) {

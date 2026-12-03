@@ -31,6 +31,9 @@
 // ("[audio] axfx ..."), and the original's results are kept. BRAWL_AXFX_NATIVE=0: run the translated originals.
 
 #include "abi_bridge.h"
+#if defined(__linux__)
+#include <pthread.h>
+#endif
 #include "axfx_async.h"
 #include "brawl_dirty_memory.h"
 #include "insn_count.h"
@@ -2519,6 +2522,9 @@ void WaitForJob(State& g, uint64_t tail) {
 }
 
 void WorkerMain(State* g) {
+#if defined(__linux__)
+  pthread_setname_np(pthread_self(), "axfx");  // per-thread CPU in top / schedstat (Android: all else is "SDLThread")
+#endif
     for (uint64_t tail = 0;; ++tail) {
         if (g->published.load(std::memory_order_acquire) == tail) WaitForJob(*g, tail);
         RunJob(g->slots[tail % kSlots]);

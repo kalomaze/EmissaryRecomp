@@ -71,6 +71,11 @@ The runtime's Riivolution patch handling is a port of Dolphin's
 (both marked `SPDX-License-Identifier: GPL-2.0-or-later`).
 Source: <https://github.com/dolphin-emu/dolphin>
 
+### libadrenotools (with liblinkernsbypass) - BSD-2-Clause
+
+`aurora-main/extern/libadrenotools`, from <https://github.com/bylaws/libadrenotools>: loads a custom Vulkan
+driver (Mesa Turnip) on Android Adreno GPUs. Its `LICENSE` file is kept beside the source.
+
 ### Dolphin Emulator WIA/RVZ reading - GPL-2.0-or-later
 
 Copyright (c) 2020 Dolphin Emulator Project.
@@ -184,6 +189,7 @@ trees themselves (fetched by `Launcher/Prepare-Dependencies.ps1`) so end-user bu
 | Tracy Profiler | pinned commit | BSD-3-Clause | <https://github.com/wolfpld/tracy> |
 | C++/WinRT | - | MIT (Microsoft) | <https://github.com/microsoft/cppwinrt> |
 | nodtool (disc image extraction) | v2.0.0-alpha.10 | MIT OR Apache-2.0 | <https://github.com/encounter/nod> |
+| Mesa Turnip Vulkan driver (Android arm64 APK; K11MCH1 build, pinned in `tools/android/build.ps1`) | 26.0.0 R8 | MIT | <https://gitlab.freedesktop.org/mesa/mesa>, <https://github.com/K11MCH1/AdrenoToolsDrivers> |
 
 ### Dual-licensed components - elections made by this project
 

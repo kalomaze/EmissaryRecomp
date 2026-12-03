@@ -21,6 +21,9 @@
 // G3D_NATIVE_MODELS=a,b limits it to models whose names contain a or b. G3D_NATIVE_LOG=1 logs each model once with
 // its verdict. The per-scene caches (compiled lists, shape-list records, model names) go on every scene change.
 #include "abi_bridge.h"
+#if defined(__linux__)
+#include <pthread.h>
+#endif
 #include "g3d_native.h"
 #include "gx_guest_write.h"
 #include "memory.h"
@@ -1498,6 +1501,9 @@ private:
         parked_.store(false, std::memory_order_relaxed);
     }
     void Run() {
+#if defined(__linux__)
+        pthread_setname_np(pthread_self(), "g3d-draw");  // per-thread CPU in top / schedstat (Android: all else is "SDLThread")
+#endif
         GX_HLE_SetDrawWorker(true);
         std::vector<uint8_t> shadow(GXShadowBytes());
         GXShadowUseOwn(shadow.data());

@@ -49,7 +49,9 @@ def count_chunk(args):
 def host_counts(binary, objdump):
     # One objdump over a few hundred MB takes minutes; split the code at function symbols into chunks and
     # disassemble them in parallel (MKW_GATE_JOBS, default: every CPU this process may use).
-    nm = objdump[: -len("objdump")] + "nm" if objdump.endswith("objdump") else "nm"
+    # llvm-objdump -> llvm-nm beside it (llvm-objdump.exe -> llvm-nm.exe on Windows, as the NDK's are).
+    stem, ext = os.path.splitext(objdump) if objdump.lower().endswith(".exe") else (objdump, "")
+    nm = stem[: -len("objdump")] + "nm" + ext if stem.endswith("objdump") else "nm"
     listing = subprocess.run([nm, "-n", "--defined-only", binary], capture_output=True, text=True, check=True).stdout
     addresses = [int(line.split()[0], 16) for line in listing.splitlines()
                  if len(line.split()) == 3 and line.split()[1] in "tT"]

@@ -330,8 +330,12 @@ char *SDL_SYS_GetCurrentDirectory(void)
 ]==]
 [==[    // WiiCompiled: only while this is the one command buffer being recorded, with the gate held so none starts
     // meanwhile (defragmentation re-points buffers another thread's recording may be using), and from any submit.
+    static int noDefrag = -1;  // WiiCompiled: SDL_GPU_VULKAN_NO_DEFRAG=1 never defragments
+    if (noDefrag < 0) {
+        noDefrag = SDL_getenv_unsafe("SDL_GPU_VULKAN_NO_DEFRAG") != NULL;
+    }
     if (renderer->allocationsToDefragCount > 0 &&
-        !renderer->defragInProgress) {
+        !renderer->defragInProgress && !noDefrag) {
         SDL_LockMutex(renderer->defragGate);
         if (SDL_GetAtomicInt(&renderer->recordingCommandBuffers) <= 1) {
             if (!VULKAN_INTERNAL_DefragmentMemory(renderer, vulkanCommandBuffer))
@@ -618,6 +622,42 @@ static bool D3D12_Submit(
     SDL_LockMutex(renderer->submitLock);
     D3D12_INTERNAL_WiiTestRemoveDevice(renderer);
 ]==])
+  # Android: a Vulkan loader handle opened by the application (libadrenotools loading a custom driver such
+  # as Mesa Turnip) is used instead of dlopen("libvulkan.so"). Aurora sets it as the global property
+  # "WiiCompiled.vulkan.loader_handle" before the GPU device is created.
+  # Android: 1 MiB uniform buffers instead of 32 KiB. Aurora pushes a GX draw's ~2 KiB uniform block to both stages
+  # for every draw; with 32 KiB a stage took a new uniform buffer and a new descriptor set every ~13 draws (~1,400
+  # descriptor writes a frame in Brawl, which Adreno's drivers make expensive). The range a shader sees stays
+  # MAX_UBO_SECTION_SIZE, so no Vulkan limit changes.
+  _aurora_sdl3_replace("${sdl_source_dir}/src/gpu/SDL_sysgpu.h" "Android: 1 MiB uniform buffers"
+[==[#define UNIFORM_BUFFER_SIZE            32768]==]
+[==[#if defined(__ANDROID__)  // WiiCompiled: see AuroraSDL3Patches.cmake
+#define UNIFORM_BUFFER_SIZE            1048576
+#else
+#define UNIFORM_BUFFER_SIZE            32768
+#endif]==])
+  set(_androidvk "${sdl_source_dir}/src/video/android/SDL_androidvulkan.c")
+  if (EXISTS "${_androidvk}")
+    _aurora_sdl3_replace("${_androidvk}" "Android Vulkan loader handle from the application"
+[==[    _this->vulkan_config.loader_handle = SDL_LoadObject(path);
+    if (!_this->vulkan_config.loader_handle) {]==]
+[==[    _this->vulkan_config.loader_handle = SDL_GetPointerProperty(SDL_GetGlobalProperties(), "WiiCompiled.vulkan.loader_handle", NULL); // WiiCompiled
+    if (!_this->vulkan_config.loader_handle) {
+        _this->vulkan_config.loader_handle = SDL_LoadObject(path);
+    }
+    if (!_this->vulkan_config.loader_handle) {]==])
+    _aurora_sdl3_replace("${_androidvk}" "Android Vulkan loader handle from the application (kept loaded)"
+[==[    if (_this->vulkan_config.loader_handle) {
+        SDL_UnloadObject(_this->vulkan_config.loader_handle);
+        _this->vulkan_config.loader_handle = NULL;
+    }]==]
+[==[    if (_this->vulkan_config.loader_handle) {
+        if (_this->vulkan_config.loader_handle != SDL_GetPointerProperty(SDL_GetGlobalProperties(), "WiiCompiled.vulkan.loader_handle", NULL)) {
+            SDL_UnloadObject(_this->vulkan_config.loader_handle);
+        }
+        _this->vulkan_config.loader_handle = NULL;
+    }]==])
+  endif ()
 
   # Windows: controller detection on a thread of its own. A device plugged in or out (any device interface: the
   # HIDAPI discovery window listens to all of them) made SDL_UpdateJoysticks, which the event pump runs, list every

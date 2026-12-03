@@ -1,4 +1,5 @@
 #include "host_context.h"
+#include "big_stack_main.h"
 
 #include <cstdlib>
 #include <limits>
@@ -25,7 +26,7 @@ void Worker(void*)
 }
 } // namespace
 
-int main()
+MKW_TEST_MAIN
 {
     if (!HostContext::InitializeScheduler(&g_scheduler) ||
         !HostContext::IsCurrent(g_scheduler)) {
@@ -55,4 +56,5 @@ int main()
 
     HostContext::Destroy(g_worker);
     HostContext::ShutdownScheduler(g_scheduler);
+    return 0;
 }

@@ -1,4 +1,6 @@
 #include "save_states.h"
+#include "guest_memory_map.h"
+#include "big_stack_main.h"
 #include "host_context.h"
 #include "abi_bridge.h"
 #include "fiber_manager.h"
@@ -15,7 +17,9 @@
 
 namespace {
 // Lightweight stand-ins for the guest machine around the real save-state code.
-std::vector<uint8_t> mem1(Memory::kMem1Size), mem2(Memory::kMem2Size);
+// The banks' backed bytes, which save states copy (GuestMemoryMap::kBanks: MEM1 backs 32 MB of which the game is told 24).
+std::vector<uint8_t> mem1(GuestMemoryMap::Info(GuestMemoryMap::Bank::Mem1).size),
+    mem2(GuestMemoryMap::Info(GuestMemoryMap::Bank::Mem2).size);
 std::vector<uint8_t> lockedCache(Memory::kLockedCacheSize);
 CpuContext cpu{};
 HostContext::Handle scheduler, worker;
@@ -67,7 +71,7 @@ std::vector<std::pair<uint32_t, Fiber::GuestFiber>> Fiber::GuestFiberManager::Co
 }
 void Fiber::GuestFiberManager::RestoreFibers(const std::vector<std::pair<uint32_t, Fiber::GuestFiber>>&, uint32_t) {}
 
-int main() {
+MKW_TEST_MAIN {
     int top;
     require(HostContext::InitializeScheduler(&scheduler));
     SaveStates::MarkStackTop(&top + 1);

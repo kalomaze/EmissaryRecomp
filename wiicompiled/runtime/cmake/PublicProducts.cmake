@@ -338,6 +338,9 @@ function(mkw_configure_product target)
         # exported SDL_main (runtime/src/main.cpp). 16 KiB pages keep it loadable on Android 15+
         # devices that use them.
         target_link_libraries(${target} PRIVATE android log ${CMAKE_DL_LIBS})
+        if(TARGET mkw::libco)  # x86_64 (the emulator)
+            target_link_libraries(${target} PRIVATE mkw::libco)
+        endif()
         target_link_options(${target} PRIVATE "LINKER:-z,max-page-size=16384" "LINKER:--no-undefined")
         set_target_properties(${target} PROPERTIES OUTPUT_NAME main)
     elseif(MKW_PLATFORM_SWITCH)

@@ -142,7 +142,7 @@ inline Nav ReadNav(bool typing = false) {
     nav.nextTab = (pressed & kR) != 0;
     nav.confirm = (pressed & (kA | kStart)) || ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter) ||
                   (!typing && ImGui::IsKeyPressed(ImGuiKey_Space));
-    nav.back = (pressed & kB) || ImGui::IsKeyPressed(ImGuiKey_Escape);
+    nav.back = (pressed & kB) || ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_AppBack);  // AppBack: Android's Back
     const ImGuiIO& io = ImGui::GetIO();
     if (io.InputQueueCharacters.Size > 0 || io.MouseWheel != 0 || ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
         ImGui::IsKeyPressed(ImGuiKey_UpArrow) || ImGui::IsKeyPressed(ImGuiKey_DownArrow) || ImGui::IsKeyPressed(ImGuiKey_LeftArrow) ||

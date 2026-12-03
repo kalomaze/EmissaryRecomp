@@ -1,4 +1,7 @@
 #include <aurora/aurora.h>
+#if defined(__linux__)
+#include <pthread.h>
+#endif
 
 #ifdef AURORA_ENABLE_GX
 #include "gfx/common.hpp"
@@ -327,6 +330,9 @@ bool run_frame_worker_cycle(gfx::SealedFrame& sealedFrame) noexcept;
 #endif
 
 void frame_worker_main() noexcept {
+#if defined(__linux__)
+  pthread_setname_np(pthread_self(), "aurora-frame");  // per-thread CPU in top / schedstat (Android: all else is "SDLThread")
+#endif
   {
     std::lock_guard lock(g_frameWorker.mutex);
     g_frameWorker.threadId = std::this_thread::get_id();
@@ -1250,6 +1256,9 @@ PresenterState g_presenter;
 std::atomic<bool> g_presenterStarted{false};
 
 void presenter_main() noexcept {
+#if defined(__linux__)
+  pthread_setname_np(pthread_self(), "aurora-present");  // per-thread CPU in top / schedstat (Android: all else is "SDLThread")
+#endif
   if (!SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH)) {
     Log.warn("Could not raise the asynchronous presenter thread priority: {}", SDL_GetError());
   }
@@ -2208,11 +2217,15 @@ bool run_frame_worker_cycle(gfx::SealedFrame& sealedFrame) noexcept {
   }
   g_frameWorker.cv.notify_all();
 
+  WorkerClock::time_point overlapStart{}, overlapEncoded{}, overlapPublished{};
   if (overlapEncode) {
     // Mutex-free: the producer drains and records the next frame in parallel, taking the renderer
     // mutex per drain, and this phase never takes it.
+    overlapStart = WorkerClock::now();
     presentationJobs = encode_sealed_frame(sealedFrame, ctx);
+    overlapEncoded = WorkerClock::now();
     publish_presentations(std::move(presentationJobs), ctx.interpolationActive);
+    overlapPublished = WorkerClock::now();
     if (imguiNewFrameOwed) {
       // Safe only now: every slot has replayed this frame's ImGui draw lists.
       std::lock_guard gpuLock(g_rendererGpuMutex);
@@ -2225,6 +2238,31 @@ bool run_frame_worker_cycle(gfx::SealedFrame& sealedFrame) noexcept {
     g_frameWorker.cv.notify_all();
   }
 
+  // AURORA_FRAME_WORKER_STATS=1: every 600 cycles, the average time of each stage, the overlapped encode and publish
+  // included (the slow-frame line above leaves them out).
+  static const bool workerStats = std::getenv("AURORA_FRAME_WORKER_STATS") != nullptr;
+  if (workerStats) {
+    const auto msOf = [](WorkerClock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+    static double seal = 0, encode = 0, publish = 0, waitPrepare = 0, prepareNext = 0, overlapEnc = 0, overlapPub = 0;
+    static int cycles = 0;
+    seal += msOf(sealed - cycleStart);
+    encode += msOf(encoded - sealed);
+    publish += msOf(published - encoded);
+    waitPrepare += msOf(prepareStart - published);
+    prepareNext += msOf(WorkerClock::now() - prepareStart) - (overlapEncode ? msOf(overlapPublished - overlapStart) : 0.0);
+    if (overlapEncode) {
+      overlapEnc += msOf(overlapEncoded - overlapStart);
+      overlapPub += msOf(overlapPublished - overlapEncoded);
+    }
+    if (++cycles == 600) {
+      Log.info("Frame worker, 600 cycles avg: seal {:.2f} ms, encode {:.2f}, publish {:.2f}, wait to prepare {:.2f}, "
+               "prepare next {:.2f}, overlapped encode {:.2f}, overlapped publish {:.2f}",
+               seal / cycles, encode / cycles, publish / cycles, waitPrepare / cycles, prepareNext / cycles,
+               overlapEnc / cycles, overlapPub / cycles);
+      seal = encode = publish = waitPrepare = prepareNext = overlapEnc = overlapPub = 0;
+      cycles = 0;
+    }
+  }
   record_frame_telemetry();
   return true;
 }
