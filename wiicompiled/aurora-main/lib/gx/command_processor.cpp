@@ -500,8 +500,8 @@ static void apply_xf_viewport() {
   constexpr f32 z24Scale = 16777216.0f;
 
   set_logical_viewport({
-      .left = ox - 340.0f - width / 2.0f,
-      .top = oy - 340.0f - height / 2.0f,
+      .left = ox - 342.0f - width / 2.0f,
+      .top = oy - 342.0f - height / 2.0f,
       .width = width,
       .height = height,
       .znear = (oz - sz) / z24Scale,
@@ -580,6 +580,8 @@ static void handle_cp(u8 addr, u32 value, bool bigEndian);
 static void handle_xf(const u8* data, u32& pos, u32 size, bool bigEndian);
 static bool handle_draw(u8 cmd, const u8* data, u32& pos, u32 size, bool bigEndian);
 static bool handle_aurora(const u8* data, u32& pos, u32 size, bool bigEndian);
+static u32 vtx_size_pure(GXVtxFmt fmt);
+static bool submit_compiled_draw_list_guest(std::unique_lock<std::recursive_mutex>& gpuLock, const u8* data, u32 size);
 
 // NSMBW: time spent decoding GX commands (and waiting for the renderer lock first), and draws
 // decoded, for the runtime's NSMBW_LOG_FPS breakdown.
@@ -710,25 +712,19 @@ static void note_decode_off_gx_thread(const char* where) {
     std::fprintf(stderr, "[aurora] [gxthread] decoded state written off the GX thread: %s\n", where);
 }
 
-uint32_t process(const u8* data, u32 size, bool bigEndian) {
-  ZoneScoped;
-  if (worker::enabled() && !worker::on_gx_thread()) UNLIKELY {
-    note_decode_off_gx_thread("process");
+static void split_staging_releasing_lock(std::unique_lock<std::recursive_mutex>& gpuLock) {
+  const bool held = gpuLock.owns_lock();
+  if (held) gpuLock.unlock();
+  {
+    const worker::BatchLockRelease release;
+    gfx::split_staging_batch();
   }
-  ProcessTimer timer;
-  // Everything decoded here mutates renderer state (GX state, the recorded command lists and the mapped staging buffers), so take the renderer GPU mutex once for the whole drain rather than once per draw command.
-  // Only a contended acquire is timed: process() runs ~20k times a frame in SPM gn3_12, and two clock reads per call cost ~0.8 ms.
-  // The GX thread holds it across its whole batch already (worker::holds_batch_lock): no recursive re-lock per call.
-  std::unique_lock gpuLock(aurora::renderer_gpu_mutex(), std::defer_lock);
-  if (!worker::holds_batch_lock() && !gpuLock.try_lock()) {
-    const auto lockStart = StatTiming() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    gpuLock.lock();
-    if (StatTiming()) {
-      g_statLockNanos.fetch_add(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - lockStart).count(),
-          std::memory_order_relaxed);
-    }
-  }
+  if (held) gpuLock.lock();
+}
+
+static uint32_t process_internal(std::unique_lock<std::recursive_mutex>& gpuLock, const u8* data, u32 size,
+                                 bool bigEndian, bool streaming, u32 dlDepth, bool& stagingFull) {
+  stagingFull = false;
   const ZFreezeRunEnd zfreezeRunEnd;  // the recorded draws point into `data`, which outlives only this call
   u32 pos = 0;
 
@@ -748,7 +744,11 @@ uint32_t process(const u8* data, u32 size, bool bigEndian) {
       continue;
 
     case CP_CMD_LOAD_BP_REG: {
+      if (streaming && pos + 4 > size) UNLIKELY {
+        return commandStart;
+      }
       CHECK(pos + 4 <= size, "BP reg read overrun");
+      if (pos + 4 > size) UNLIKELY return size;
       u32 value = read_u32(data + pos, bigEndian);
       pos += 4;
       const bool wasDirty = g_gxState.stateDirty;
@@ -758,7 +758,11 @@ uint32_t process(const u8* data, u32 size, bool bigEndian) {
     }
 
     case CP_CMD_LOAD_CP_REG: {
+      if (streaming && pos + 5 > size) UNLIKELY {
+        return commandStart;
+      }
       CHECK(pos + 5 <= size, "CP reg read overrun");
+      if (pos + 5 > size) UNLIKELY return size;
       u8 addr = data[pos++];
       u32 value = read_u32(data + pos, bigEndian);
       pos += 4;
@@ -769,6 +773,12 @@ uint32_t process(const u8* data, u32 size, bool bigEndian) {
     }
 
     case CP_CMD_LOAD_XF_REG: {
+      if (streaming) {
+        if (pos + 4 > size) UNLIKELY return commandStart;
+        const u32 header = read_u32(data + pos, bigEndian);
+        const u32 count = ((header >> 16) & 0xFFFF) + 1;
+        if (size - pos < 4u + count * 4u) UNLIKELY return commandStart;
+      }
       const bool wasDirty = g_gxState.stateDirty;
       const u32 start = pos;
       handle_xf(data, pos, size, bigEndian);
@@ -786,7 +796,11 @@ uint32_t process(const u8* data, u32 size, bool bigEndian) {
     case CP_CMD_LOAD_INDX_C:
     case CP_CMD_LOAD_INDX_D: {
       ZoneScopedN("LOAD_INDX");
+      if (streaming && pos + 4 > size) UNLIKELY {
+        return commandStart;
+      }
       CHECK(pos + 4 <= size, "indexed XF read overrun");
+      if (pos + 4 > size) UNLIKELY return size;
       const u32 value = read_u32(data + pos, bigEndian);
       pos += 4;
       handle_load_indx(opcode, value, bigEndian);
@@ -794,10 +808,49 @@ uint32_t process(const u8* data, u32 size, bool bigEndian) {
     }
 
     case CP_CMD_CALL_DL: {
-      // Call display list: 8 bytes (address + size)
+      // Call display list: 8 bytes (physical address + byte size)
+      if (streaming && pos + 8 > size) UNLIKELY {
+        return commandStart;
+      }
       CHECK(pos + 8 <= size, "call DL read overrun");
-      Log.warn("Ignoring nested GX_CMD_CALL_DL");
+      if (pos + 8 > size) UNLIKELY return size;
+      const u32 dlAddr = read_u32(data + pos, bigEndian);
+      const u32 dlSize = read_u32(data + pos + 4, bigEndian);
       pos += 8;
+      if (dlDepth >= 8 || dlSize == 0) UNLIKELY {
+        break;
+      }
+      const auto slice = aurora::resolve_guest_phys(dlAddr);
+      if (slice.ptr == nullptr || slice.remaining == 0) UNLIKELY {
+        static u32 invalidDlLogCount = 0;
+        if (invalidDlLogCount++ < 16) {
+          Log.warn("Ignoring GX_CMD_CALL_DL with unmapped address 0x{:08X} (size {})", dlAddr, dlSize);
+        }
+        break;
+      }
+      const u32 clampedSize = std::min<u32>(dlSize, slice.remaining);
+      struct ReplayScope {
+        bool prev = g_replayingDisplayList;
+        ReplayScope() { g_replayingDisplayList = true; }
+        ~ReplayScope() { g_replayingDisplayList = prev; }
+      } replayScope;
+      if (submit_compiled_draw_list_guest(gpuLock, slice.ptr, clampedSize)) {
+        break;
+      }
+      u32 dlOff = 0;
+      while (dlOff < clampedSize) {
+        bool dlStagingFull = false;
+        const u32 consumed =
+            process_internal(gpuLock, slice.ptr + dlOff, clampedSize - dlOff, true, false, dlDepth + 1, dlStagingFull);
+        dlOff += consumed;
+        if (dlOff < clampedSize) {
+          if (dlStagingFull) {
+            split_staging_releasing_lock(gpuLock);
+            continue;
+          }
+          break;
+        }
+      }
       break;
     }
 
@@ -806,6 +859,7 @@ uint32_t process(const u8* data, u32 size, bool bigEndian) {
       ++g_arrayUploadEpoch;
       for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
         g_gxState.arrays[i].cachedRange = {};
+        g_gxState.arrays[i].uploadedSize = 0;
       }
       // A merged draw retains its previous array uploads. Force a new draw so
       // handle_draw_unmerged observes the invalidation and uploads fresh data.
@@ -824,9 +878,18 @@ uint32_t process(const u8* data, u32 size, bool bigEndian) {
     default:
       // Draw commands occupy the full 0x80-0xBF range.
       if (is_draw_cmd(cmd)) {
+        if (streaming) {
+          if (pos + 2 > size) UNLIKELY return commandStart;
+          const u16 vtxCount = read_u16(data + pos, bigEndian);
+          const auto fmt = static_cast<GXVtxFmt>(cmd & CP_VAT_MASK);
+          const u32 vtxSize = g_gxState.lastVtxFmt == fmt ? g_gxState.lastVtxSize : vtx_size_pure(fmt);
+          const u64 needBytes = 2ull + static_cast<u64>(vtxCount) * vtxSize;
+          if (static_cast<u64>(size - pos) < needBytes) UNLIKELY return commandStart;
+        }
         try {
           if (!handle_draw(cmd, data, pos, size, bigEndian)) return size;
         } catch (const gfx::StagingBatchFull&) {
+          stagingFull = true;
           return commandStart;
         }
       } else {
@@ -851,6 +914,81 @@ uint32_t process(const u8* data, u32 size, bool bigEndian) {
     }
   }
   return size;
+}
+
+static void acquire_gpu_lock_timed(std::unique_lock<std::recursive_mutex>& gpuLock) {
+  if (!worker::holds_batch_lock() && !gpuLock.try_lock()) {
+    const auto lockStart = StatTiming() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    gpuLock.lock();
+    if (StatTiming()) {
+      g_statLockNanos.fetch_add(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - lockStart).count(),
+          std::memory_order_relaxed);
+    }
+  }
+}
+
+uint32_t process(const u8* data, u32 size, bool bigEndian) {
+  ZoneScoped;
+  if (worker::enabled() && !worker::on_gx_thread()) UNLIKELY {
+    note_decode_off_gx_thread("process");
+  }
+  ProcessTimer timer;
+  // Everything decoded here mutates renderer state (GX state, the recorded command lists and the mapped staging buffers), so take the renderer GPU mutex once for the whole drain rather than once per draw command.
+  // Only a contended acquire is timed: process() runs ~20k times a frame in SPM gn3_12, and two clock reads per call cost ~0.8 ms.
+  // The GX thread holds it across its whole batch already (worker::holds_batch_lock): no recursive re-lock per call.
+  std::unique_lock gpuLock(aurora::renderer_gpu_mutex(), std::defer_lock);
+  acquire_gpu_lock_timed(gpuLock);
+  bool stagingFull = false;
+  return process_internal(gpuLock, data, size, bigEndian, false, 0, stagingFull);
+}
+
+static std::vector<u8> s_streamCarry;
+
+void reset_stream_carry() noexcept { s_streamCarry.clear(); }
+
+void process_stream(const u8* data, u32 size) {
+  ZoneScoped;
+  if (data == nullptr || size == 0) {
+    return;
+  }
+  if (worker::enabled() && !worker::on_gx_thread()) UNLIKELY {
+    note_decode_off_gx_thread("process_stream");
+  }
+  ProcessTimer timer;
+  std::unique_lock gpuLock(aurora::renderer_gpu_mutex(), std::defer_lock);
+  acquire_gpu_lock_timed(gpuLock);
+  auto drain_stream_buffer = [&](const u8* buf, u32 len) -> u32 {
+    u32 off = 0;
+    while (off < len) {
+      bool stagingFull = false;
+      const u32 consumed = process_internal(gpuLock, buf + off, len - off, true, true, 0, stagingFull);
+      off += consumed;
+      if (off < len) {
+        if (stagingFull) {
+          split_staging_releasing_lock(gpuLock);
+          continue;
+        }
+        break;
+      }
+    }
+    return off;
+  };
+  if (s_streamCarry.empty()) {
+    const u32 off = drain_stream_buffer(data, size);
+    if (off < size) UNLIKELY {
+      s_streamCarry.assign(data + off, data + size);
+    }
+    return;
+  }
+  s_streamCarry.insert(s_streamCarry.end(), data, data + size);
+  const u32 total = static_cast<u32>(s_streamCarry.size());
+  const u32 off = drain_stream_buffer(s_streamCarry.data(), total);
+  if (off >= total) {
+    s_streamCarry.clear();
+  } else if (off > 0) {
+    s_streamCarry.erase(s_streamCarry.begin(), s_streamCarry.begin() + off);
+  }
 }
 
 // Helper to extract bit fields from a 32-bit register
@@ -903,7 +1041,9 @@ static void handle_bp(u32 value, bool bigEndian) {
     }
     const u32 merged = (g_gxState.bpRegCache[regId] & ~ssMask) | (value & ssMask);
     value = (regId << 24) | (merged & 0x00FFFFFF);
-    if (g_gxState.bpRegCache[regId] == value) return;
+    const bool isTriggerReg =
+        regId == 0x65 || regId == 0x66 || regId == 0x52 || regId == 0x45 || regId == 0x47 || regId == 0x48;
+    if (!isTriggerReg && g_gxState.bpRegCache[regId] == value) return;
     g_gxState.bpRegCache[regId] = value;
   }
   // TEV color combiner stages (0xC0, 0xC2, 0xC4, ... 0xDE)
@@ -1233,18 +1373,36 @@ static void handle_bp(u32 value, bool bigEndian) {
     break;
   }
 
-  // TLUT load address / execute (0x64, 0x65)
+  // TLUT load address / execute (0x64, 0x65) and texture cache invalidate (0x66)
   case 0x64:
     break;
   case 0x65: {
-    const auto idx = bp_get(value, 10, 0);
-    if (idx < MaxTluts) {
-      auto& slot = g_gxState.loadedTluts[idx];
+    const u32 tmemOff = bp_get(value, 10, 0);
+    const u32 lineCount = bp_get(value, 11, 10);
+    if (tmemOff < MaxTluts) {
+      auto& slot = g_gxState.loadedTluts[tmemOff];
       slot.loadTlut0 = g_gxState.bpRegCache[0x64];
       slot.numEntries = static_cast<u16>(bp_get(value, 10, 10) + 1);
     }
+    const u32 srcPhys = (g_gxState.bpRegCache[0x64] & 0x00FFFFFFu) << 5;
+    if (srcPhys != 0 && lineCount != 0) {
+      const auto slice = aurora::resolve_guest_phys(srcPhys);
+      if (slice.ptr != nullptr) {
+        auto& tmemSlot = g_gxState.tmemTluts[tmemOff];
+        tmemSlot.data = slice.ptr;
+        tmemSlot.numEntries = static_cast<u16>(std::min<u32>(lineCount * 16u, slice.remaining / 2u));
+        ++tmemSlot.revision;
+        if (tmemSlot.revision == 0) tmemSlot.revision = 1;
+        ++g_gxState.tlutLoadRevision;
+        if (g_gxState.tlutLoadRevision == 0) g_gxState.tlutLoadRevision = 1;
+        g_gxState.stateDirty = true;
+      }
+    }
     break;
   }
+  case 0x66:
+    invalidate_static_texture_cache();
+    break;
   case 0x68:
     g_gxState.fieldMode = value & 0x1u;
     break;
@@ -1516,7 +1674,12 @@ static void handle_bp(u32 value, bool bigEndian) {
     g_gxState.dispCopySrc.height = static_cast<int32_t>(bp_get(value, 10, 10) + 1u);
     break;
   }
+  case 0x4B: {
+    g_gxState.copyDstPhys = (value & 0x00FFFFFFu) << 5;
+    break;
+  }
   case 0x4D: {
+    g_gxState.copyDstStride = static_cast<u16>(bp_get(value, 10, 0));
     g_gxState.dispCopyDstWidth = static_cast<u16>(((bp_get(value, 10, 0) << 5) + 31u) >> 1);
     break;
   }
@@ -1595,18 +1758,32 @@ static void handle_bp(u32 value, bool bigEndian) {
   default:
     if (const auto mapping = decode_tex_bp_reg(regId); mapping.has_value()) {
       auto& slot = g_gxState.loadedTextures[mapping->texMapId];
+      auto update_hw_mips_flag = [](GXTexObj_& obj) {
+        const u32 mf = bp_get(obj.mode0, 3, 5) & 3u;
+        if (mf == 1u || mf == 2u || bp_get(obj.mode1, 8, 8) != 0u) {
+          obj.flags |= 1u;
+        } else {
+          obj.flags &= ~1u;
+        }
+      };
       bool changed = false;
       switch (mapping->kind) {
       case TexBpRegMapping::Kind::Mode0:
         changed = slot.mode0 != value;
         if (changed) {
           slot.mode0 = value;
+          if (slot.texObjId == 0) {
+            update_hw_mips_flag(slot);
+          }
         }
         break;
       case TexBpRegMapping::Kind::Mode1:
         changed = slot.mode1 != value;
         if (changed) {
           slot.mode1 = value;
+          if (slot.texObjId == 0) {
+            update_hw_mips_flag(slot);
+          }
         }
         break;
       case TexBpRegMapping::Kind::Image0:
@@ -1618,14 +1795,40 @@ static void handle_bp(u32 value, bool bigEndian) {
           slot.mFormat = gfx::InvalidTextureFormat;
         }
         break;
-      case TexBpRegMapping::Kind::Image3:
+      case TexBpRegMapping::Kind::Image3: {
+        const u32 phys = (value & 0x00FFFFFFu) << 5;
+        if (phys != 0) {
+          const auto slice = aurora::resolve_guest_phys(phys);
+          if (slice.ptr != nullptr) {
+            const bool wasHw = (slot.texObjId == 0);
+            changed = slot.image3 != value || slot.data != slice.ptr || !wasHw ||
+                      slot.mWidth != 0 || slot.mHeight != 0 || slot.mFormat != gfx::InvalidTextureFormat;
+            slot.image3 = value;
+            slot.data = slice.ptr;
+            slot.mWidth = 0;
+            slot.mHeight = 0;
+            slot.mFormat = gfx::InvalidTextureFormat;
+            slot.texObjId = 0;
+            slot.texDataVersion = 0;
+            slot.set_no_cache(false);
+            update_hw_mips_flag(slot);
+            break;
+          }
+        }
         changed = slot.image3 != value;
         if (changed) {
           slot.image3 = value;
         }
         break;
+      }
       case TexBpRegMapping::Kind::Tlut:
-        // TLUT region's TMEM offset
+        if (slot.texObjId == 0) {
+          const auto hwTlut = static_cast<GXTlut>(0x80000000u | (value & 0x0FFFu));
+          changed = slot.tlut != hwTlut;
+          if (changed) {
+            slot.tlut = hwTlut;
+          }
+        }
         break;
       case TexBpRegMapping::Kind::Image1:
       case TexBpRegMapping::Kind::Image2:
@@ -1664,46 +1867,6 @@ extern "C" void GXApplyBPReg(u8 reg, u32 value) {
     return;
   }
   apply_bp_word(word);
-}
-
-// A display list of BP and CP register writes and NOP padding only (big-endian; the native nw4r g3d path's material
-// lists: TEV, pixel, TEV colour, indirect matrix; a shape's vertex formats), each write applied exactly as process()
-// applies it (handle_bp, handle_cp), without process()'s renderer lock and per-command dispatch, as the runtime applies
-// the guest FIFO's BP writes (GXApplyBPReg): state writes of the decoded GX state only (the caller's lists hold no
-// copy or clear trigger). GXCallStateDisplayList calls it after GXCallDisplayList's prelude (the FIFO drained first, so
-// the order stays the same).
-void apply_state_display_list(const u8* data, u32 size) {
-  if (worker::enabled() && !worker::on_gx_thread()) UNLIKELY {
-    note_decode_off_gx_thread("state display list");
-  }
-  ProcessTimer timer;
-  struct ReplayScope {  // as process_display_list (handle_bp reads it)
-    bool prev = g_replayingDisplayList;
-    ReplayScope() { g_replayingDisplayList = true; }
-    ~ReplayScope() { g_replayingDisplayList = prev; }
-  } replayScope;
-  u32 pos = 0;
-  while (pos < size) {
-    const u8 cmd = data[pos++];
-    const u8 opcode = cmd & CP_OPCODE_MASK;
-    if (opcode == CP_CMD_NOP) continue;
-    if (opcode == CP_CMD_LOAD_CP_REG) {
-      CHECK(pos + 5 <= size, "CP reg read overrun");
-      const u8 addr = data[pos++];
-      const u32 value = read_u32(data + pos, true);
-      pos += 4;
-      const bool wasDirty = g_gxState.stateDirty;
-      handle_cp(addr, value, true);
-      if (MergeSuspectsOn()) note_write(1, addr, value, wasDirty);
-      continue;
-    }
-    CHECK(opcode == CP_CMD_LOAD_BP_REG && pos + 4 <= size, "state display list: command 0x{:02X}", cmd);
-    const u32 value = read_u32(data + pos, true);
-    pos += 4;
-    const bool wasDirty = g_gxState.stateDirty;
-    handle_bp(value, true);
-    if (MergeSuspectsOn()) note_write(0, value >> 24, value & 0xFFFFFF, wasDirty);
-  }
 }
 
 static bool cacheable_cp_register(u8 addr) {
@@ -1871,7 +2034,26 @@ static void handle_cp(u8 addr, u32 value, bool bigEndian) {
     }
     // Array base addresses (0xA0-0xAF)
     else if (addr >= 0xA0 && addr <= 0xAF) {
-      Log.error("CP_REG_ARRAYBASE_ID is not supported on Aurora. Use GX_LOAD_AURORA_ARRAYBASE instead.");
+      const u32 attrIdx = addr - 0xA0 + GX_VA_POS;
+      if (attrIdx < GX_VA_MAX_ATTR) {
+        const auto slice = aurora::resolve_guest_phys(value);
+        auto& array = g_gxState.arrays[attrIdx];
+        void* const newData = const_cast<u8*>(slice.ptr);
+        const bool leChanged = array.le != false;
+        if (array.data != newData || !array.guestSized || leChanged) {
+          array.data = newData;
+          array.size = slice.remaining;
+          array.le = false;
+          array.guestSized = true;
+          array.uploadedSize = 0;
+          array.cachedRange = {};
+          if (leChanged) {
+            mark_pipeline_state_dirty();
+          } else {
+            g_gxState.stateDirty = true;
+          }
+        }
+      }
     }
     // Array strides (0xB0-0xBF)
     else if (addr >= 0xB0 && addr <= 0xBF) {
@@ -1881,6 +2063,8 @@ static void handle_cp(u8 addr, u32 value, bool bigEndian) {
         const auto newStride = static_cast<u8>(value);
         if (array.stride != newStride) {
           array.stride = newStride;
+          array.cachedRange = {};
+          array.uploadedSize = 0;
           mark_pipeline_state_dirty();
         }
       }
@@ -3018,6 +3202,95 @@ static void spm_log_draw_extent(u8 prim, GXVtxFmt fmt, const u8* verts, u32 coun
            (int)g_gxState.alphaCompare.comp1, g_gxState.alphaCompare.ref1);
 }
 
+static inline u32 indexed_attr_elem_size(GXAttr attr, const VtxAttrFmt& attrFmt) noexcept {
+  const u32 count =
+      (attr == GX_VA_NRM && attrFmt.cnt == GX_NRM_NBT3) ? 3u : static_cast<u32>(comp_cnt_count(attr, attrFmt.cnt));
+  return static_cast<u32>(comp_type_size(attr, attrFmt.type)) * count;
+}
+
+static inline u32 array_upload_size(const AttrArray& array) noexcept {
+  return array.guestSized ? array.uploadedSize : array.size;
+}
+
+static void scan_guest_indexed_array_bounds(GXVtxFmt fmt, const u8* vertices, u32 vtxCount, u32 vtxSize,
+                                            bool bigEndian) noexcept {
+  if (vertices == nullptr || vtxCount == 0 || vtxSize == 0) return;
+  u16 guestMask = 0;
+  for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
+    const auto t = g_gxState.vtxDesc[i];
+    if ((t == GX_INDEX8 || t == GX_INDEX16) && g_gxState.arrays[i].guestSized) {
+      guestMask |= static_cast<u16>(1u << (i - GX_VA_POS));
+    }
+  }
+  if (guestMask == 0) return;
+
+  struct ActiveAttr {
+    u8 attr;
+    u8 offset;
+    u8 indexCount;
+    bool is16;
+  };
+  ActiveAttr active[MaxIndexAttr];
+  u32 activeCount = 0;
+  u32 off = 0;
+  const auto& vtxFmt = g_gxState.vtxFmts[fmt];
+  for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
+    const auto attr = static_cast<GXAttr>(i);
+    const auto& af = vtxFmt.attrs[i];
+    const auto t = g_gxState.vtxDesc[i];
+    u32 sz = 0;
+    switch (t) {
+    case GX_NONE:
+      break;
+    case GX_DIRECT:
+      sz = static_cast<u32>(comp_type_size(attr, af.type)) * comp_cnt_count(attr, af.cnt);
+      break;
+    case GX_INDEX8:
+    case GX_INDEX16: {
+      const bool is16 = (t == GX_INDEX16);
+      const u8 idxCnt = (attr == GX_VA_NRM && af.cnt == GX_NRM_NBT3) ? 3 : 1;
+      sz = idxCnt * (is16 ? 2u : 1u);
+      if (i >= GX_VA_POS && (guestMask & (1u << (i - GX_VA_POS))) != 0) {
+        active[activeCount++] = {static_cast<u8>(i), static_cast<u8>(off), idxCnt, is16};
+      }
+      break;
+    }
+    }
+    off += sz;
+  }
+  if (activeCount == 0) return;
+
+  u16 maxIdx[MaxIndexAttr]{};
+  for (u32 v = 0; v < vtxCount; ++v) {
+    const u8* vp = vertices + static_cast<size_t>(v) * vtxSize;
+    for (u32 k = 0; k < activeCount; ++k) {
+      const u8* p = vp + active[k].offset;
+      for (u8 c = 0; c < active[k].indexCount; ++c) {
+        u16 idx;
+        if (active[k].is16) {
+          idx = read_u16(p + c * 2, bigEndian);
+        } else {
+          idx = p[c];
+        }
+        if (idx > maxIdx[k]) maxIdx[k] = idx;
+      }
+    }
+  }
+  for (u32 k = 0; k < activeCount; ++k) {
+    const int i = active[k].attr;
+    auto& array = g_gxState.arrays[i];
+    if (array.data == nullptr) continue;
+    const u32 elemBytes = indexed_attr_elem_size(static_cast<GXAttr>(i), vtxFmt.attrs[i]);
+    const u64 need = static_cast<u64>(maxIdx[k]) * array.stride + std::max<u32>(array.stride, elemBytes);
+    const u32 uploadBytes = static_cast<u32>(std::min<u64>(need, array.size));
+    if (uploadBytes > array.uploadedSize) {
+      array.uploadedSize = uploadBytes;
+      array.cachedRange = {};
+      g_gxState.stateDirty = true;
+    }
+  }
+}
+
 static bool admit_draw(GXPrimitive prim, GXVtxFmt fmt, u16 count, uint32_t vertexBytes, bool merged = false,
                        const CachedIndexTemplate* knownTemplate = nullptr) {
   const auto& indexTemplate = knownTemplate != nullptr ? *knownTemplate : cached_index_template(prim, count);
@@ -3029,8 +3302,10 @@ static bool admit_draw(GXPrimitive prim, GXVtxFmt fmt, u16 count, uint32_t verte
     demand[1] *= 1 + MaxStagedSamples;
   for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
     if ((g_gxState.vtxDesc[i] == GX_INDEX8 || g_gxState.vtxDesc[i] == GX_INDEX16) &&
-        g_gxState.arrays[i].cachedRange.size == 0)
-      demand[3] += gfx::staging_storage_bytes(g_gxState.arrays[i].size);
+        g_gxState.arrays[i].cachedRange.size == 0) {
+      const u32 uploadSize = array_upload_size(g_gxState.arrays[i]);
+      if (uploadSize > 0) demand[3] += gfx::staging_storage_bytes(uploadSize);
+    }
   }
   return gfx::staging_has_space(demand);
 }
@@ -3169,6 +3444,7 @@ static bool handle_draw(u8 cmd, const u8* data, u32& pos, u32 size, bool bigEndi
     pos += totalVtxBytes;
     return true;
   }
+  scan_guest_indexed_array_bounds(fmt, data + pos, vtxCount, vtxSize, bigEndian);
   if (!g_gxState.zFreeze) update_zfreeze_reference(prim, fmt, data + pos, vtxCount, vtxSize, bigEndian);
   // SPM: with the view widened past 16:9, a quad covering the game's whole 16:9 view (backdrop colour,
   // sky, fade curtains) is drawn unwidened so it covers the whole screen instead of leaving the
@@ -3191,7 +3467,7 @@ static bool handle_draw(u8 cmd, const u8* data, u32& pos, u32 size, bool bigEndi
   // 1: never merge; 2: not while drawing into the EFB below line 456 (light textures, tile frames);
   // 3: only there.
   const bool scratch =
-      noMergeMode >= 2 && g_gxState.xfViewport[4] - 340.0f + g_gxState.xfViewport[1] > 455.0f;
+      noMergeMode >= 2 && g_gxState.xfViewport[4] - 342.0f + g_gxState.xfViewport[1] > 455.0f;
   const bool noMerge = noMergeMode == 1 || (noMergeMode == 2 && scratch) || (noMergeMode == 3 && !scratch);
   // Decide admission before allocating anything. The merged path needs only
   // vertices and indices; it must not resolve pipelines or upload arrays.
@@ -3386,9 +3662,15 @@ static void dump_draw(char kind, GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, c
         sourceDigest = dump_digest(obj.data, size);
       }
       u64 paletteDigest = 0;
-      if (is_palette_format(obj.format()) && obj.tlut < MaxTluts) {
-        const auto& tlut = g_gxState.loadedTluts[obj.tlut];
-        paletteDigest = dump_digest(tlut.data, static_cast<size_t>(tlut.numEntries) * 2);
+      if (is_palette_format(obj.format())) {
+        const u32 rawTlut = static_cast<u32>(obj.tlut);
+        if ((rawTlut & 0x80000000u) != 0) {
+          const auto& tlut = g_gxState.tmemTluts[rawTlut & 0x3FFu];
+          paletteDigest = dump_digest(tlut.data, static_cast<size_t>(tlut.numEntries) * 2);
+        } else if (rawTlut < MaxTluts) {
+          const auto& tlut = g_gxState.loadedTluts[rawTlut];
+          paletteDigest = dump_digest(tlut.data, static_cast<size_t>(tlut.numEntries) * 2);
+        }
       }
       const auto& bound = g_gxState.textures[i];
       append(" t%u:%016llx,%ux%u,f%u,m%u,pal%016llx", i, static_cast<unsigned long long>(sourceDigest), obj.width(),
@@ -3547,13 +3829,16 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount,
       if (s_staged.size() > 4096) UNLIKELY {  // addresses no longer drawn: drop the old epochs' entries
         absl::erase_if(s_staged, [](const auto& entry) { return entry.second.epoch != g_arrayUploadEpoch; });
       }
-      gfx::Range range;
-      if (const auto it = s_staged.find(array.data);
-          it != s_staged.end() && it->second.epoch == g_arrayUploadEpoch && it->second.size >= array.size) {
-        range = it->second.range;
-      } else {
-        range = gfx::push_storage(static_cast<const uint8_t*>(array.data), array.size);
-        s_staged[array.data] = StagedArray{range, array.size, g_arrayUploadEpoch};
+      const u32 uploadSize = array_upload_size(array);
+      gfx::Range range{};
+      if (array.data != nullptr && uploadSize > 0) {
+        if (const auto it = s_staged.find(array.data);
+            it != s_staged.end() && it->second.epoch == g_arrayUploadEpoch && it->second.size >= uploadSize) {
+          range = it->second.range;
+        } else {
+          range = gfx::push_storage(static_cast<const uint8_t*>(array.data), uploadSize);
+          s_staged[array.data] = StagedArray{range, uploadSize, g_arrayUploadEpoch};
+        }
       }
       ranges.vaRanges[i - GX_VA_POS] = range;
       array.cachedRange = range;
@@ -3639,7 +3924,7 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount,
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Compiled draw lists, for the native nw4r g3d path (runtime hle/g3d_native.cpp, through GXCallDisplayListCompiled):
+// Compiled draw lists, for guest display lists (CP_CMD_CALL_DL):
 // a model shape's primitive display list holds draw commands and, for a skinned (envelope) shape, groups of indexed XF
 // loads (its matrix palette) between them. process() handles each command by itself (handle_draw: vertex size,
 // zfreeze capture, merge test, a vertex push and an index push). Compiled, the list is runs: a group of loads, then
@@ -3650,8 +3935,8 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount,
 // found newest first, solved at once); the counters as process() makes them. A run that does not fit the staging
 // batch, or would take the draw command it joins past 65536 vertices, goes draw by draw (submit_compiled_strip), as
 // process() splits it. Anything it does not reproduce exactly (diagnostics, interpolation, CULL_ALL, lines or points,
-// more than one vertex format, other commands) is left to process(). Entries are keyed by list address and checked
-// against the caller's digest; clear_compiled_draw_lists drops them all (the runtime calls it on a scene change).
+// more than one vertex format, other commands) is left to process(). Entries are keyed by list address and validated
+// against guest write generations; clear_compiled_draw_lists drops them all (the runtime calls it on a scene change).
 // ---------------------------------------------------------------------------------------------------------------
 namespace {
 struct CompiledStrip {
@@ -3672,12 +3957,17 @@ struct CompiledRun {
   u32 firstIndexCount = 0, firstIndexEntries = 0;
 };
 struct CompiledDrawList {
-  u64 digest = 0;
+  u64 fineGen = aurora::kGuestWriteUntracked;
+  u64 vtxLayoutHash = 0;
   u32 size = 0;
   u32 vtxSize = 0;  // the layout it was compiled for
   bool ok = false;
+  bool hasNonDrawCmd = false;
   GXVtxFmt fmt = GX_VTXFMT0;
   bool hasQuad4 = false;
+  u16 sawIdxMask = 0;
+  std::array<u16, MaxIndexAttr> maxIdx{};
+  std::array<u8, MaxIndexAttr> elemBytes{};
   u32 completeStrips = 0;  // over all runs
   std::vector<std::pair<u8, u32>> loads;  // indexed XF loads: opcode, value
   std::vector<CompiledRun> runs;
@@ -3720,11 +4010,43 @@ static u32 vtx_size_pure(GXVtxFmt fmt) {
   return vtxSize;
 }
 
-static void compile_draw_list(CompiledDrawList& c, const u8* data, u32 size, u64 digest) {
+static u64 vtx_layout_hash(GXVtxFmt fmt) noexcept {
+  const u8 bit = static_cast<u8>(1u << static_cast<u32>(fmt));
+  if ((g_gxState.cachedVtxLayoutMask & bit) != 0) LIKELY {
+    return g_gxState.cachedVtxLayoutHash[fmt];
+  }
+  u64 h = 14695981039346656037ull;
+  const auto mix = [&](u64 v) { h = (h ^ v) * 1099511628211ull; };
+  const auto& vtxFmt = g_gxState.vtxFmts[fmt];
+  for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
+    const auto t = static_cast<u32>(g_gxState.vtxDesc[i]);
+    if (t == GX_NONE) {
+      mix(0);
+      continue;
+    }
+    const auto& af = vtxFmt.attrs[i];
+    mix(t | (static_cast<u64>(af.cnt) << 4) | (static_cast<u64>(af.type) << 12) | (static_cast<u64>(af.frac) << 20));
+  }
+  g_gxState.cachedVtxLayoutHash[fmt] = h;
+  g_gxState.cachedVtxLayoutMask |= bit;
+  return h;
+}
+
+static void compile_draw_list(CompiledDrawList& c, const u8* data, u32 size, u64 fineGen) {
   c = CompiledDrawList{};
-  c.digest = digest;
+  c.fineGen = fineGen;
   c.size = size;
   c.runs.emplace_back();
+
+  struct ActiveIdxAttr {
+    u8 attrSlot;  // 0..11 (attr - GX_VA_POS)
+    u8 offset;
+    u8 indexCount;
+    bool is16;
+  };
+  ActiveIdxAttr activeIdx[MaxIndexAttr];
+  u32 activeIdxCount = 0;
+
   bool first = true;
   u32 pos = 0;
   while (pos < size) {
@@ -3747,15 +4069,51 @@ static void compile_draw_list(CompiledDrawList& c, const u8* data, u32 size, u64
       pos += 4;
       continue;
     }
-    if (!is_draw_cmd(cmd)) return;
+    if (!is_draw_cmd(cmd)) {
+      c.hasNonDrawCmd = true;
+      return;
+    }
     const auto fmt = static_cast<GXVtxFmt>(cmd & CP_VAT_MASK);
     const GXPrimitive prim = primitive_from_draw_cmd(cmd);
-    if (prim == GX_LINES || prim == GX_LINESTRIP || prim == GX_POINTS) return;
+    if (prim == GX_LINES || prim == GX_LINESTRIP || prim == GX_POINTS) {
+      c.hasNonDrawCmd = true;
+      return;
+    }
     if (first) {
       c.fmt = fmt;
       c.vtxSize = vtx_size_pure(fmt);
+      c.vtxLayoutHash = vtx_layout_hash(fmt);
+      u32 off = 0;
+      const auto& vtxFmt = g_gxState.vtxFmts[fmt];
+      for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
+        const auto attr = static_cast<GXAttr>(i);
+        const auto& af = vtxFmt.attrs[i];
+        const auto t = g_gxState.vtxDesc[i];
+        u32 sz = 0;
+        switch (t) {
+        case GX_NONE:
+          break;
+        case GX_DIRECT:
+          sz = static_cast<u32>(comp_type_size(attr, af.type)) * comp_cnt_count(attr, af.cnt);
+          break;
+        case GX_INDEX8:
+        case GX_INDEX16: {
+          const bool is16 = (t == GX_INDEX16);
+          const u8 idxCnt = (attr == GX_VA_NRM && af.cnt == GX_NRM_NBT3) ? 3 : 1;
+          sz = idxCnt * (is16 ? 2u : 1u);
+          if (i >= GX_VA_POS) {
+            const u8 slot = static_cast<u8>(i - GX_VA_POS);
+            activeIdx[activeIdxCount++] = {slot, static_cast<u8>(off), idxCnt, is16};
+            c.elemBytes[slot] = static_cast<u8>(indexed_attr_elem_size(attr, af));
+          }
+          break;
+        }
+        }
+        off += sz;
+      }
       first = false;
     } else if (fmt != c.fmt) {
+      c.hasNonDrawCmd = true;
       return;
     }
     if (pos + 2 > size) return;
@@ -3767,7 +4125,22 @@ static void compile_draw_list(CompiledDrawList& c, const u8* data, u32 size, u64
     CompiledStrip strip{prim, count, has_complete_primitive(prim, count), 0};
     if (strip.complete) {
       strip.offset = static_cast<u32>(c.vertices.size());
-      c.vertices.insert(c.vertices.end(), data + pos, data + pos + bytes);
+      const u8* const stripVerts = data + pos;
+      c.vertices.insert(c.vertices.end(), stripVerts, stripVerts + bytes);
+      if (activeIdxCount > 0) {
+        for (u32 v = 0; v < count; ++v) {
+          const u8* vp = stripVerts + static_cast<size_t>(v) * c.vtxSize;
+          for (u32 k = 0; k < activeIdxCount; ++k) {
+            const u8* p = vp + activeIdx[k].offset;
+            const u8 slot = activeIdx[k].attrSlot;
+            c.sawIdxMask |= static_cast<u16>(1u << slot);
+            for (u8 ic = 0; ic < activeIdx[k].indexCount; ++ic) {
+              const u16 idx = activeIdx[k].is16 ? read_u16(p + ic * 2, true) : p[ic];
+              if (idx > c.maxIdx[slot]) c.maxIdx[slot] = idx;
+            }
+          }
+        }
+      }
       const auto& tmpl = cached_index_template(prim, count);
       if (run.completeStrips == 0) {
         run.firstPrim = prim;
@@ -3792,12 +4165,30 @@ static void compile_draw_list(CompiledDrawList& c, const u8* data, u32 size, u64
   c.ok = !first;
 }
 
+static void ensure_compiled_guest_array_extents(const CompiledDrawList& c, GXVtxFmt /*fmt*/) noexcept {
+  if (c.sawIdxMask == 0) return;
+  for (u32 k = 0; k < MaxIndexAttr; ++k) {
+    if ((c.sawIdxMask & (1u << k)) == 0) continue;
+    const int i = GX_VA_POS + static_cast<int>(k);
+    auto& array = g_gxState.arrays[i];
+    if (!array.guestSized || array.data == nullptr) continue;
+    const u32 elemBytes = c.elemBytes[k];
+    const u64 need = static_cast<u64>(c.maxIdx[k]) * array.stride + std::max<u32>(array.stride, elemBytes);
+    const u32 uploadBytes = static_cast<u32>(std::min<u64>(need, array.size));
+    if (uploadBytes > array.uploadedSize) {
+      array.uploadedSize = uploadBytes;
+      array.cachedRange = {};
+      g_gxState.stateDirty = true;
+    }
+  }
+}
+
 // One complete strip, as handle_draw submits it after its zfreeze capture (the compiled path's rare case: a run that
 // does not fit the staging batch, or would push the draw it joins past 65536 vertices, where process() opens a new
 // draw mid-run). The renderer lock is held (gpuLock) and released only to split a full staging batch, as process()'s
 // caller does.
-static void submit_compiled_strip(std::unique_lock<std::recursive_mutex>& gpuLock, GXPrimitive prim, GXVtxFmt fmt,
-                                  const u8* vertices, u16 count, u32 vtxSize) {
+static void submit_compiled_strip(std::unique_lock<std::recursive_mutex>& gpuLock, const CompiledDrawList& c,
+                                  GXPrimitive prim, GXVtxFmt fmt, const u8* vertices, u16 count, u32 vtxSize) {
   const u32 bytes = u32(count) * vtxSize;
   const auto& tmpl = cached_index_template(prim, count);
   auto mergeTarget = [&]() -> DrawData* {
@@ -3810,10 +4201,8 @@ static void submit_compiled_strip(std::unique_lock<std::recursive_mutex>& gpuLoc
   };
   DrawData* last = mergeTarget();
   if (!admit_draw(prim, fmt, count, bytes, last != nullptr, last != nullptr ? &tmpl : nullptr)) {
-    const bool held = gpuLock.owns_lock();  // not when the GX thread's batch holds the lock instead
-    if (held) gpuLock.unlock();
-    gfx::split_staging_batch();
-    if (held) gpuLock.lock();
+    split_staging_releasing_lock(gpuLock);
+    ensure_compiled_guest_array_extents(c, fmt);
     last = mergeTarget();
     if (!admit_draw(prim, fmt, count, bytes, last != nullptr, last != nullptr ? &tmpl : nullptr))
       throw gfx::StagingCapacityError("Compiled draw does not fit after capacity submission");
@@ -3836,40 +4225,18 @@ static void submit_compiled_strip(std::unique_lock<std::recursive_mutex>& gpuLoc
   }
 }
 
-bool submit_compiled_draw_list(const u8* data, u32 size, u64 digest, const u8* key) {
+static bool compiled_draw_lists_disabled() noexcept {
   static const bool off = std::getenv("NSMBW_NO_MERGE") != nullptr || std::getenv("SPM_FLAT_TEST") != nullptr ||
                           std::getenv("AURORA_NO_COMPILED_DRAWS") != nullptr;
-  if (off || MergeSuspectsOn() || g_spmDrawDump || g_spmBBoxArmed || frame_interpolation_identity_needed() ||
-      s_lastDrawRecordedInterpolation || g_gxState.cullMode == GX_CULL_ALL)
-    return false;
-  if (const u32 clears = s_compiledListClears.load(std::memory_order_relaxed); clears != s_compiledListClearsSeen) {
-    s_compiledLists.clear();
-    s_compiledListClearsSeen = clears;
-  }
-  auto& c = s_compiledLists[key != nullptr ? key : data];
-  // The format's current vertex size: calculate_last_vtx_size's cached one when it holds this format (every vertex
-  // descriptor or format write drops that cache, clearVtxSizeCache), else the 21-attribute sum.
-  const auto currentVtxSize = [](GXVtxFmt fmt) {
-    return g_gxState.lastVtxFmt == fmt ? u32{g_gxState.lastVtxSize} : vtx_size_pure(fmt);
-  };
-  if (c.digest != digest || c.size != size || (c.ok && c.vtxSize != currentVtxSize(c.fmt)))
-    compile_draw_list(c, data, size, digest);
-  if (!c.ok || c.completeStrips == 0 || (c.hasQuad4 && g_spmProjWiden != 1.f)) return false;
+  return off || MergeSuspectsOn() || g_spmDrawDump || g_spmBBoxArmed || frame_interpolation_identity_needed() ||
+         s_lastDrawRecordedInterpolation || g_gxState.cullMode == GX_CULL_ALL;
+}
 
-  ProcessTimer timer;
-  std::unique_lock gpuLock(aurora::renderer_gpu_mutex(), std::defer_lock);  // as process()
-  if (!worker::holds_batch_lock() && !gpuLock.try_lock()) {
-    const auto lockStart = StatTiming() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    gpuLock.lock();
-    if (StatTiming()) {
-      g_statLockNanos.fetch_add(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - lockStart).count(),
-          std::memory_order_relaxed);
-    }
-  }
+static void execute_compiled_draw_list(std::unique_lock<std::recursive_mutex>& gpuLock, const CompiledDrawList& c) {
   // handle_draw's first steps for the first draw: the format's vertex size (selecting the format dirties the state).
   const GXVtxFmt fmt = c.fmt;
   const u32 vtxSize = g_gxState.lastVtxFmt == fmt ? g_gxState.lastVtxSize : calculate_last_vtx_size(fmt);
+  ensure_compiled_guest_array_extents(c, fmt);
   // Run by run, as process() would decode the list: the run's indexed XF loads (a skinned shape's matrix palette; each
   // dirties the state, so the run's first draw opens a new draw command), then its draws: the first merges into the
   // last draw command or opens one, the others merge into that.
@@ -3907,8 +4274,10 @@ bool submit_compiled_draw_list(const u8* data, u32 size, u64 digest, const u8* k
         demand[1] = gfx::staging_uniform_bytes(resolve_pipeline_state(run.firstPrim, fmt).shaderInfo.uniformSize);
         for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
           if ((g_gxState.vtxDesc[i] == GX_INDEX8 || g_gxState.vtxDesc[i] == GX_INDEX16) &&
-              g_gxState.arrays[i].cachedRange.size == 0)
-            demand[3] += gfx::staging_storage_bytes(g_gxState.arrays[i].size);
+              g_gxState.arrays[i].cachedRange.size == 0) {
+            const u32 uploadSize = array_upload_size(g_gxState.arrays[i]);
+            if (uploadSize > 0) demand[3] += gfx::staging_storage_bytes(uploadSize);
+          }
         }
       }
       fast = gfx::staging_has_space(demand);
@@ -3917,7 +4286,7 @@ bool submit_compiled_draw_list(const u8* data, u32 size, u64 digest, const u8* k
       for (u32 s = 0; s < run.numStrips; ++s) {
         const CompiledStrip& strip = c.strips[run.firstStrip + s];
         if (strip.complete)
-          submit_compiled_strip(gpuLock, strip.prim, fmt, c.vertices.data() + strip.offset, strip.count, vtxSize);
+          submit_compiled_strip(gpuLock, c, strip.prim, fmt, c.vertices.data() + strip.offset, strip.count, vtxSize);
       }
       continue;
     }
@@ -3973,6 +4342,39 @@ bool submit_compiled_draw_list(const u8* data, u32 size, u64 digest, const u8* k
     gfx::g_mergedDrawCallCount += mergedDraws;
     AURORA_HZ_ADD(kAuroraHzMergedDraws, mergedDraws);
   }
+}
+
+static bool submit_compiled_draw_list_guest(std::unique_lock<std::recursive_mutex>& gpuLock, const u8* data, u32 size) {
+  if (size == 0 || compiled_draw_lists_disabled()) return false;
+  // Material/register display lists start with BP/XF/CP commands (0x61, 0x10, 0x08); reject in O(1) before
+  // touching the fine write-generation table or hashing into s_compiledLists.
+  const u8 firstCmd = data[0];
+  if (firstCmd != CP_CMD_NOP && !is_draw_cmd(firstCmd)) {
+    const u8 op = firstCmd & CP_OPCODE_MASK;
+    if (op != CP_CMD_LOAD_INDX_A && op != CP_CMD_LOAD_INDX_B && op != CP_CMD_LOAD_INDX_C && op != CP_CMD_LOAD_INDX_D) {
+      return false;
+    }
+  }
+  const u64 fineGen = aurora::guest_write_fine_generation(data, size);
+  if (fineGen == aurora::kGuestWriteUntracked) return false;
+  if (const u32 clears = s_compiledListClears.load(std::memory_order_relaxed); clears != s_compiledListClearsSeen) {
+    s_compiledLists.clear();
+    s_compiledListClearsSeen = clears;
+  }
+  if (s_compiledLists.size() > 8192) UNLIKELY {
+    s_compiledLists.clear();
+  }
+  auto& c = s_compiledLists[data];
+  if (c.fineGen == fineGen && c.size == size) {
+    if (c.hasNonDrawCmd) return false;
+    if (!c.ok || c.vtxLayoutHash != vtx_layout_hash(c.fmt)) {
+      compile_draw_list(c, data, size, fineGen);
+    }
+  } else {
+    compile_draw_list(c, data, size, fineGen);
+  }
+  if (!c.ok || c.completeStrips == 0 || (c.hasQuad4 && g_spmProjWiden != 1.f)) return false;
+  execute_compiled_draw_list(gpuLock, c);
   return true;
 }
 
@@ -4042,10 +4444,12 @@ bool handle_aurora(const u8* data, u32& pos, u32 size, bool bigEndian) {
 
     auto& array = g_gxState.arrays[attrIdx];
     const auto newData = reinterpret_cast<void*>(arrayAddr);
-    if (array.data != newData || array.size != arraySize || array.le != le) {
+    if (array.data != newData || array.size != arraySize || array.le != le || array.guestSized) {
       array.data = newData;
       array.size = arraySize;
       array.le = le;
+      array.guestSized = false;
+      array.uploadedSize = 0;
       // Only drop the cached upload when the backing array actually changes.
       array.cachedRange = {};
       mark_pipeline_state_dirty();
@@ -4102,6 +4506,8 @@ bool handle_aurora(const u8* data, u32& pos, u32 size, bool bigEndian) {
     slot.tlutDataVersion = read_u32(data + pos, bigEndian);
     pos += 4;
     slot.set_no_cache(false); // Reset no-cache flag
+    ++g_gxState.tlutLoadRevision;
+    if (g_gxState.tlutLoadRevision == 0) g_gxState.tlutLoadRevision = 1;
     g_gxState.stateDirty = true;
   } else if (subCmd == GX_LOAD_AURORA_DESTROY_TEXOBJ) {
     CHECK(pos + 4 <= size, "GX_LOAD_AURORA_DESTROY_TEXOBJ read overrun");

@@ -1038,11 +1038,22 @@ namespace {
            << RecompMod::CurrentTranslatedExecutionAddress() << std::dec << std::nouppercase << ")";
     throw Memory::AccessViolation(addr, length, reason.str());
 }
+static inline bool IsGpuControlMmio(uint32_t addr) noexcept {
+    // CP (0xCC000000..0xCC0000FF: CP_SR/CP_CR/CP_CLEAR/perf) and PE (0xCC001000..0xCC0010FF: PE_TOKEN/PE_SR)
+    // registers touched by translated GXInit, GXClearGPMetric, GXReadDrawSync, etc.
+    return (addr >= 0xCC000000u && addr < 0xCC000100u) || (addr >= 0xCC001000u && addr < 0xCC001100u);
+}
+
+static inline uint32_t ReadGpuControlMmio(uint32_t addr) noexcept {
+    if (addr == 0xCC000000u) return 0x000Cu;  // CP_SR: cmd_idle | read_idle
+    return 0u;
+}
 } // namespace
 
 uint8_t MemoryInline::Read8Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
         if (!IsDeviceMmioAddress(addr)) return 0;  // nothing on the bus there: reads 0, writes dropped
+        if (IsGpuControlMmio(addr)) return static_cast<uint8_t>(ReadGpuControlMmio(addr));
         ThrowMmioReadBlocked(addr, sizeof(uint8_t));
     }
     return ReadScalar<uint8_t>(addr);
@@ -1051,6 +1062,7 @@ uint8_t MemoryInline::Read8Slow(uint32_t addr) {
 uint16_t MemoryInline::Read16Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
         if (!IsDeviceMmioAddress(addr)) return 0;  // nothing on the bus there: reads 0, writes dropped
+        if (IsGpuControlMmio(addr)) return static_cast<uint16_t>(ReadGpuControlMmio(addr));
         ThrowMmioReadBlocked(addr, sizeof(uint16_t));
     }
     return ReadScalar<uint16_t>(addr);
@@ -1059,6 +1071,7 @@ uint16_t MemoryInline::Read16Slow(uint32_t addr) {
 uint32_t MemoryInline::Read32Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
         if (!IsDeviceMmioAddress(addr)) return 0;  // nothing on the bus there: reads 0, writes dropped
+        if (IsGpuControlMmio(addr)) return ReadGpuControlMmio(addr);
         ThrowMmioReadBlocked(addr, sizeof(uint32_t));
     }
     const uint32_t value = ReadScalar<uint32_t>(addr);
@@ -1068,6 +1081,7 @@ uint32_t MemoryInline::Read32Slow(uint32_t addr) {
 uint64_t MemoryInline::Read64Slow(uint32_t addr) {
     if (IsMmioAddress(addr)) {
         if (!IsDeviceMmioAddress(addr)) return 0;  // nothing on the bus there: reads 0, writes dropped
+        if (IsGpuControlMmio(addr)) return ReadGpuControlMmio(addr);
         ThrowMmioReadBlocked(addr, sizeof(uint64_t));
     }
     return ReadScalar<uint64_t>(addr);
@@ -1101,7 +1115,7 @@ void MemoryInline::Write8Slow(uint32_t addr, uint8_t val) {
         return;
     }
     if (IsMmioAddress(addr)) {
-        if (!IsDeviceMmioAddress(addr)) return;  // nothing on the bus there: reads 0, writes dropped
+        if (!IsDeviceMmioAddress(addr) || IsGpuControlMmio(addr)) return;
         throw Memory::AccessViolation(addr, sizeof(val), "MMIO write blocked (non-GPU)");
     }
     WriteScalar(addr, val);
@@ -1113,7 +1127,7 @@ void MemoryInline::Write16Slow(uint32_t addr, uint16_t val) {
         return;
     }
     if (IsMmioAddress(addr)) {
-        if (!IsDeviceMmioAddress(addr)) return;  // nothing on the bus there: reads 0, writes dropped
+        if (!IsDeviceMmioAddress(addr) || IsGpuControlMmio(addr)) return;
         throw Memory::AccessViolation(addr, sizeof(val), "MMIO write blocked (non-GPU)");
     }
     WriteScalar(addr, val);
@@ -1125,7 +1139,7 @@ void MemoryInline::Write32Slow(uint32_t addr, uint32_t val) {
         return;
     }
     if (IsMmioAddress(addr)) {
-        if (!IsDeviceMmioAddress(addr)) return;  // nothing on the bus there: reads 0, writes dropped
+        if (!IsDeviceMmioAddress(addr) || IsGpuControlMmio(addr)) return;
         throw Memory::AccessViolation(addr, sizeof(val), "MMIO write blocked (non-GPU)");
     }
     WriteScalar(addr, val);
@@ -1140,7 +1154,7 @@ void MemoryInline::Write64Slow(uint32_t addr, uint64_t val) {
         return;
     }
     if (IsMmioAddress(addr)) {
-        if (!IsDeviceMmioAddress(addr)) return;  // nothing on the bus there: reads 0, writes dropped
+        if (!IsDeviceMmioAddress(addr) || IsGpuControlMmio(addr)) return;
         throw Memory::AccessViolation(addr, sizeof(val), "MMIO write blocked (non-GPU)");
     }
     WriteScalar(addr, val);
@@ -1155,7 +1169,7 @@ void MemoryInline::WriteFloat32Slow(uint32_t addr, double val) {
         return;
     }
     if (IsMmioAddress(addr)) {
-        if (!IsDeviceMmioAddress(addr)) return;  // nothing on the bus there: reads 0, writes dropped
+        if (!IsDeviceMmioAddress(addr) || IsGpuControlMmio(addr)) return;
         throw Memory::AccessViolation(addr, sizeof(float), "MMIO write blocked (non-GPU)");
     }
 

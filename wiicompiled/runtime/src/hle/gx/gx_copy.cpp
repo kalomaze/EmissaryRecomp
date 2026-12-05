@@ -113,6 +113,9 @@ void DownloadEfbCopiesForRange(uint32_t addr, uint32_t size) {
             if (static_cast<uint64_t>(it->first) + it->second > start) overlapping.push_back(it->first);
         }
     }
+    if (!overlapping.empty()) {
+        GX_HLE_FlushDirectFifo();
+    }
     for (const uint32_t copyAddr : overlapping) {
         aurora_flush_efb_copy_to_ram(GuestToHostPtr(copyAddr));  // no-op unless still pending
     }
@@ -169,6 +172,9 @@ void InvalidateEfbCopyDestinationsForRange(uint32_t addr, uint32_t size) {
 
     // Preserve FIFO ordering: the destroy command is emitted before any later
     // texture load that can consume the freshly flushed RAM bytes.
+    if (!retired.empty()) {
+        GX_HLE_FlushDirectFifo();
+    }
     for (const uint32_t copyAddr : retired) {
         GXDestroyCopyTex(GuestToHostPtr(copyAddr));
     }
@@ -179,11 +185,15 @@ void InvalidateEfbCopyDestinationsForRange(uint32_t addr, uint32_t size) {
 // ============================================================================
 
 extern "C" void GX__SetDispCopySrc_HLE(uint32_t l, uint32_t t, uint32_t w, uint32_t h) {
+    GX_HLE_FlushDirectFifo();
     GXSetDispCopySrc((u16)l, (u16)t, (u16)w, (u16)h);
 }
 PPC_NATIVE_OVERRIDE_VOID(801f1524, GX__SetDispCopySrc_HLE, (uint32_t l, uint32_t t, uint32_t w, uint32_t h), (l, t, w, h));
 
-extern "C" void GX__SetDispCopyDst_HLE(uint32_t w, uint32_t h) { GXSetDispCopyDst((u16)w, (u16)h); }
+extern "C" void GX__SetDispCopyDst_HLE(uint32_t w, uint32_t h) {
+    GX_HLE_FlushDirectFifo();
+    GXSetDispCopyDst((u16)w, (u16)h);
+}
 PPC_NATIVE_OVERRIDE_VOID(801f15a4, GX__SetDispCopyDst_HLE, (uint32_t w, uint32_t h), (w, h));
 
 // ============================================================================
@@ -191,6 +201,7 @@ PPC_NATIVE_OVERRIDE_VOID(801f15a4, GX__SetDispCopyDst_HLE, (uint32_t w, uint32_t
 // ============================================================================
 
 extern "C" void GX__SetTexCopySrc_HLE(uint32_t l, uint32_t t, uint32_t w, uint32_t h) {
+    GX_HLE_FlushDirectFifo();
     GXSetTexCopySrc((u16)l, (u16)t, (u16)w, (u16)h);
     g_texCopyState.srcLeft=(u16)l; g_texCopyState.srcTop=(u16)t;
     g_texCopyState.srcWidth=(u16)w; g_texCopyState.srcHeight=(u16)h;
@@ -198,6 +209,7 @@ extern "C" void GX__SetTexCopySrc_HLE(uint32_t l, uint32_t t, uint32_t w, uint32
 PPC_NATIVE_OVERRIDE_VOID(801f1564, GX__SetTexCopySrc_HLE, (uint32_t l, uint32_t t, uint32_t w, uint32_t h), (l, t, w, h));
 
 extern "C" void GX__SetTexCopyDst_HLE(uint32_t w, uint32_t h, uint32_t f, uint32_t m) {
+    GX_HLE_FlushDirectFifo();
     GXSetTexCopyDst((u16)w, (u16)h, (GXTexFmt)f, (GXBool)m);
     g_texCopyState.dstWidth=(u16)w; g_texCopyState.dstHeight=(u16)h;
     g_texCopyState.dstFormat=f; g_texCopyState.dstMipmap=m;
@@ -205,6 +217,7 @@ extern "C" void GX__SetTexCopyDst_HLE(uint32_t w, uint32_t h, uint32_t f, uint32
 PPC_NATIVE_OVERRIDE_VOID(801f15c8, GX__SetTexCopyDst_HLE, (uint32_t w, uint32_t h, uint32_t f, uint32_t m), (w, h, f, m));
 
 extern "C" void GX__SetCopyFilter_HLE(uint32_t aa, uint32_t spa, uint32_t vf, uint32_t vfa) {
+    GX_HLE_FlushDirectFifo();
     uint8_t sp[12][2]={}, vfb[7]={};
     if(spa) std::memcpy(sp, GuestToHostPtr(spa, 24), 24);
     if(vfa) std::memcpy(vfb, GuestToHostPtr(vfa, 7), 7);
@@ -212,7 +225,10 @@ extern "C" void GX__SetCopyFilter_HLE(uint32_t aa, uint32_t spa, uint32_t vf, ui
 }
 PPC_NATIVE_OVERRIDE_VOID(801f1b2c, GX__SetCopyFilter_HLE, (uint32_t aa, uint32_t spa, uint32_t vf, uint32_t vfa), (aa, spa, vf, vfa));
 
-extern "C" void GX__SetDispCopyGamma_HLE(uint32_t g) { GXSetDispCopyGamma((GXGamma)g); }
+extern "C" void GX__SetDispCopyGamma_HLE(uint32_t g) {
+    GX_HLE_FlushDirectFifo();
+    GXSetDispCopyGamma((GXGamma)g);
+}
 PPC_NATIVE_OVERRIDE_VOID(801f1d10, GX__SetDispCopyGamma_HLE, (uint32_t g), (g));
 
 // ============================================================================
@@ -273,19 +289,19 @@ void PresentFrame(bool atDisplayCopy) {
 bool GX_HLE_PresentsAtFrameEnd() { return EarlyPresentOn(); }
 
 void GX_HLE_NoteDrawSyncToken(uint32_t bpWord) {
-    if ((bpWord >> 24) == kBpPeTokenInt && (bpWord & 0xFFFFu) == kFrameEndToken && !t_gxDrawWorker &&
-        EarlyPresentOn()) {
+    if ((bpWord >> 24) == kBpPeTokenInt && (bpWord & 0xFFFFu) == kFrameEndToken && EarlyPresentOn()) {
         s_frameEndTokenSeen = true;
     }
 }
 
 void GX_HLE_FrameEndFlush() {
-    if (t_gxDrawWorker || !s_frameEndTokenSeen) return;
+    if (!s_frameEndTokenSeen) return;
     s_frameEndTokenSeen = false;
     if (!s_copyAwaitsFrameEnd) return;
     s_copyAwaitsFrameEnd = false;
     HZ_PHASE(kHzCopyDispTicks);
     EnsureAuroraFrameActive();
+    GX_HLE_FlushDirectFifo();
     aurora_gx_order_point();  // the copy sees every draw before it (see GX__CopyDisp_HLE)
     if (!VI_HLE_PresentSuppressed()) aurora_gx_early_display_copy();  // a re-run's frame is not shown: no copy
     aurora_gx_keep_efb_once();  // the game's own copies of this picture come after the frame ends here
@@ -295,6 +311,7 @@ void GX_HLE_FrameEndFlush() {
 extern "C" void GX__CopyDisp_HLE(uint32_t da, uint32_t c) {
     HZ_PHASE(kHzCopyDispTicks);
     EnsureAuroraFrameActive();
+    GX_HLE_FlushDirectFifo();
     // Its picture was presented at the frame end before it (early present): only the copy's clear.
     const bool presentedEarly = EarlyPresentOn() && !s_copyAwaitsFrameEnd;
     // GX copies are FIFO-ordered on hardware. Drain submitted draws before
@@ -324,6 +341,7 @@ PPC_NATIVE_OVERRIDE_VOID(801f1d24, GX__CopyDisp_HLE, (uint32_t da, uint32_t c), 
 extern "C" void GX__CopyTex_HLE(uint32_t da, uint32_t c) {
     HZ_PHASE(kHzCopyTexTicks);
     EnsureAuroraFrameActive();
+    GX_HLE_FlushDirectFifo();
     // Match GX FIFO ordering: texture copies observe all prior draws (an ordering point; see GX__CopyDisp_HLE). A copy
     // the CPU reads back waits where it is read (aurora_flush_efb_copy_to_ram syncs).
     aurora_gx_order_point();
@@ -401,7 +419,10 @@ PPC_NATIVE_OVERRIDE_VOID(801f1e60, GX__CopyTex_HLE, (uint32_t da, uint32_t c), (
 // GXSetDispCopyYScale (SPM 0x8028DC64) / GXGetYScaleFactor (0x8028DA34): SPM calls these directly
 // (NSMBW's EGG inlined them). Translated, they read the SDK's own copy state, which the native copy
 // hooks never fill, and programmed a bogus vertical XFB scale (every column smeared top to bottom).
-extern "C" uint32_t GX__SetDispCopyYScale_HLE(float vscale) { return GXSetDispCopyYScale(vscale); }
+extern "C" uint32_t GX__SetDispCopyYScale_HLE(float vscale) {
+    GX_HLE_FlushDirectFifo();
+    return GXSetDispCopyYScale(vscale);
+}
 PPC_NATIVE_OVERRIDE(801F19E8, GX__SetDispCopyYScale_HLE, uint32_t, (float vscale), (vscale));
 
 extern "C" float GX__GetYScaleFactor_HLE(uint32_t efbHeight, uint32_t xfbHeight) {

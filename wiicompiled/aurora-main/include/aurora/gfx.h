@@ -175,6 +175,16 @@ typedef uint64_t (*AuroraGuestWriteGenerationCallback)(const void* hostPtr, size
 typedef void (*AuroraGuestWriteNotifyCallback)(const void* hostPtr, size_t size);
 void aurora_set_guest_write_hooks(AuroraGuestWriteGenerationCallback generation,
                                   AuroraGuestWriteNotifyCallback notify);
+void aurora_set_guest_fine_write_hook(AuroraGuestWriteGenerationCallback fineGeneration);
+void aurora_set_guest_ram_banks(const void* mem1Host, uint32_t mem1Size,
+                                const void* mem2Host, uint32_t mem2Size);
+// Thread-safe signal that guest RAM holding a cached texture or TLUT was rewritten (e.g. DCFlushRange on
+// reused THP movie Y/U/V buffers without GXInvalidateTexAll). Aurora revalidates texture caches on next draw.
+void aurora_notify_tex_ram_write();
+// Direct guest-FIFO submission: appends raw big-endian Wii GX command bytes straight to Aurora's command processor
+// (or its GX worker queue). Flush hands pending chunks over without waiting; sync waits for completion.
+void aurora_submit_guest_fifo(const uint8_t* data, uint32_t size);
+void aurora_flush_guest_fifo();
 
 #ifdef __cplusplus
 }

@@ -72,7 +72,7 @@ extern "C" int32_t OS__RestoreInterrupts_HLE(int32_t level);
 std::atomic_bool g_auroraFrameActive{false};
 std::atomic_bool g_auroraFrameHadWork{false};
 
-int32_t SpmDumpTarget();  // gx_vertex.cpp: drawdump.txt's frame
+int32_t SpmDumpTarget();  // gx_utils.cpp: drawdump.txt's frame
 
 namespace {
 

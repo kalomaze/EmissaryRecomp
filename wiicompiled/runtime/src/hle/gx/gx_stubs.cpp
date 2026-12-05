@@ -1,47 +1,42 @@
-#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include "gx_internal.h"
 #include "runtime_log.h"
 #include "hz_perf.h"
-#include "g3d_native.h"
-
-extern "C" void __GXSetSUTexRegs();
 
 // ============================================================================
-// FIFO Write Helpers
+// Draw Sync & Early Present
 // ============================================================================
 
-// g3d_native.h's recorder sees every guest FIFO byte as written (big-endian), whichever helper wrote it.
-extern "C" void GX_HLE_FIFO_WriteFloat(float val) {
-    u32 raw; std::memcpy(&raw, &val, 4);
-    const uint8_t be[4] = {uint8_t(raw >> 24), uint8_t(raw >> 16), uint8_t(raw >> 8), uint8_t(raw)};
-    g3dn::HleRec rec(g3dn::kRecFifo, be, 4);
-    if (rec.skip) return;
-    try { HleFifoWrite(raw, 4); } catch (...) { RT_LOGF(RT_TAG_GX, "FIFO write float failed\n"); }
-}
+extern "C" void GX_HLE_FIFO_WriteBurst(const uint8_t* data, uint32_t sizeBytes);
 
-extern "C" void GX_HLE_FIFO_Write32(uint32_t val) {
-    const uint8_t be[4] = {uint8_t(val >> 24), uint8_t(val >> 16), uint8_t(val >> 8), uint8_t(val)};
-    g3dn::HleRec rec(g3dn::kRecFifo, be, 4);
-    if (rec.skip) return;
-    HleFifoWrite(val, 4);
+// Hook GXSetDrawSync (0x801F08D8) so Early Present detects the 0xFFE0 frame-end token
+// without parsing BP packets on the game thread's FIFO write fast path.
+extern "C" void GX__SetDrawSync_HLE(uint32_t token) {
+    const uint32_t tok = token & 0xFFFFu;
+    GX_HLE_NoteDrawSyncToken((0x48u << 24) | tok);
+    const uint8_t pkts[10] = {
+        0x61u, 0x48u, 0x00u, static_cast<uint8_t>(tok >> 8), static_cast<uint8_t>(tok),
+        0x61u, 0x47u, 0x00u, static_cast<uint8_t>(tok >> 8), static_cast<uint8_t>(tok),
+    };
+    GX_HLE_FIFO_WriteBurst(pkts, sizeof(pkts));
+    try {
+        const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
+        if (gd) {
+            if (Memory::Read32(gd + 0x5FCu) != 0) {
+                if (CpuContext* cpu = TryGetCpuContext()) {
+                    CpuContext call = *cpu;
+                    InvokeIndirectCpu(0x801F0E10u, &call);
+                }
+            }
+            Memory::Write16(gd + 2u, 0);
+        }
+    } catch (...) {}
+    if (!IsDisplayListActive()) {
+        GX_HLE_FlushDirectFifo();
+    }
 }
-extern "C" void GX_HLE_FIFO_Write16(uint16_t val) {
-    const uint8_t be[2] = {uint8_t(val >> 8), uint8_t(val)};
-    g3dn::HleRec rec(g3dn::kRecFifo, be, 2);
-    if (rec.skip) return;
-    HleFifoWrite(static_cast<u32>(val), 2);
-}
-extern "C" void GX_HLE_FIFO_Write8(uint8_t val) {
-    g3dn::HleRec rec(g3dn::kRecFifo, &val, 1);
-    if (rec.skip) return;
-    HleFifoWrite(static_cast<u32>(val), 1);
-}
-
-// Brawl's GXSetDrawSync (0x801F08D8) runs translated: its PE_TOKEN_INT/PE_TOKEN BP writes go down the gather pipe like
-// any FIFO bytes, and its GXFlush half calls the HLE __GXSetDirtyState and PPCSync. Brawl's only GXReadDrawSync caller,
-// a GPU watchdog (0x8003D834), ignores the token it reads through its own __peReg (0xCC001000).
+PPC_NATIVE_OVERRIDE_VOID(801f08d8, GX__SetDrawSync_HLE, (uint32_t token), (token));
 
 extern "C" void OSWakeupThread_HLE(CpuContext* ctx);
 
@@ -55,8 +50,6 @@ extern "C" void GX__FinishInterruptHandler_HLE() {
         if (gd) Memory::Write16(gd + 0x0Au, static_cast<uint16_t>(Memory::Read16(gd + 0x0Au) | 0x0008u));
         Memory::Write8(kGxDrawDoneFlagAddr, 1);
     } catch (...) {}
-    // As the SDK handler: the game's draw-done callback, then wake GXWaitDrawDone sleepers. Brawl's frame
-    // pacing (gfApplication's frame buffer slots) is released from that callback.
     if (CpuContext* cpu = TryGetCpuContext()) {
         if (const uint32_t cb = Memory::Read32(kGxDrawDoneCallbackAddr)) {
             CpuContext call = *cpu;
@@ -69,10 +62,8 @@ extern "C" void GX__FinishInterruptHandler_HLE() {
 }
 PPC_NATIVE_OVERRIDE_VOID(801f0d2c, GX__FinishInterruptHandler_HLE, (), ());
 
-// BRAWL_DRAWDONE_SITES=1: per call site (host return address as an offset into the executable, and the guest LR),
-// how often GXDrawDone runs and how long it blocks, logged every 4800 calls (~10 s in a match). With Aurora's GX
-// thread on, that block is the wait for the GX thread to finish decoding.
-extern "C" char __executable_start __attribute__((weak));  // Horizon's linker script has none: 0 (absolute addresses)
+// BRAWL_DRAWDONE_SITES=1: per call site, how often GXDrawDone runs and how long it blocks.
+extern "C" char __executable_start __attribute__((weak));
 static void NoteDrawDoneSite(const void* hostReturn, uint32_t guestLr, uint64_t nanos) {
     static const bool on = std::getenv("BRAWL_DRAWDONE_SITES") != nullptr;
     if (!on) return;
@@ -94,6 +85,7 @@ static void NoteDrawDoneSite(const void* hostReturn, uint32_t guestLr, uint64_t 
 
 extern "C" void GX__DrawDone_HLE() {
     HZ_PHASE(kHzDrawDoneTicks);
+    GX_HLE_FlushDirectFifo();
     try { Memory::Write8(kGxDrawDoneFlagAddr, 0); } catch (...) {}
     const auto start = std::chrono::steady_clock::now();
     GXDrawDone();
@@ -105,46 +97,12 @@ extern "C" void GX__DrawDone_HLE() {
 }
 PPC_NATIVE_OVERRIDE_VOID(801f0a30, GX__DrawDone_HLE, (), ());
 
-extern "C" void GX__PixModeSync_HLE() {
-    try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write16(gd + 2, 0); } catch (...) {}
-    GXPixModeSync();
-}
-PPC_NATIVE_OVERRIDE_VOID(801f0af0, GX__PixModeSync_HLE, (), ());
-
 // ============================================================================
-// Hardware Revision / Thread Query - No-ops
-// ============================================================================
-
-extern "C" void __GX__InitRevisionBits_HLE() {}
-PPC_NATIVE_OVERRIDE_VOID(801ed7d8, __GX__InitRevisionBits_HLE, (), ());
-
-// ============================================================================
-// Texture State Management - Aurora handles internally
-// ============================================================================
-
-extern "C" void __GX__SetSUTexRegs_HLE() {
-    __GXSetSUTexRegs();
-    try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write16(gd + 2, 0); } catch (...) {}
-}
-PPC_NATIVE_OVERRIDE_VOID(801f3294, __GX__SetSUTexRegs_HLE, (), ());
-
-extern "C" void __GX__SetTmemConfig_HLE(uint32_t mode) {
-    // TMEM layout configuration - Aurora manages internally
-    (void)mode;
-}
-PPC_NATIVE_OVERRIDE_VOID(801F33FC, __GX__SetTmemConfig_HLE, (uint32_t mode), (mode));
-
-extern "C" void __GX__FlushTextureState_HLE() {
-    // BP texture state flush - Aurora handles via API
-    try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write16(gd + 2, 0); } catch (...) {}
-}
-PPC_NATIVE_OVERRIDE_VOID(801f3b78, __GX__FlushTextureState_HLE, (), ());
-
-// ============================================================================
-// Copy Configuration - No-ops for features Aurora doesn't use
+// Copy Configuration & Bounding Box
 // ============================================================================
 
 extern "C" void GX__SetDispCopyFrame2Field_HLE(uint32_t f) {
+    GX_HLE_FlushDirectFifo();
     GXSetDispCopyFrame2Field(f);
     try {
         const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
@@ -157,6 +115,7 @@ extern "C" void GX__SetDispCopyFrame2Field_HLE(uint32_t f) {
 PPC_NATIVE_OVERRIDE_VOID(801f16e4, GX__SetDispCopyFrame2Field_HLE, (uint32_t f), (f));
 
 extern "C" void GX__SetCopyClamp_HLE(uint32_t c) {
+    GX_HLE_FlushDirectFifo();
     GXSetCopyClamp(static_cast<GXFBClamp>(c));
     try {
         const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
@@ -170,7 +129,7 @@ extern "C" void GX__SetCopyClamp_HLE(uint32_t c) {
 PPC_NATIVE_OVERRIDE_VOID(801f1704, GX__SetCopyClamp_HLE, (uint32_t c), (c));
 
 extern "C" void GX__ClearBoundingBox_HLE() {
-    SpmBBoxClear();
+    GX_HLE_FlushDirectFifo();
     GXClearBoundingBox();
     try {
         const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
@@ -178,36 +137,6 @@ extern "C" void GX__ClearBoundingBox_HLE() {
     } catch (...) {}
 }
 PPC_NATIVE_OVERRIDE_VOID(801f1fb8, GX__ClearBoundingBox_HLE, (), ());
-
-// GXReadBoundingBox (SPM 0x8028E26C, this SDK's order: left, top, right, bottom).
-extern "C" void GX__ReadBoundingBox_SPM(uint32_t leftPtr, uint32_t topPtr, uint32_t rightPtr, uint32_t bottomPtr) {
-    uint16_t l = 0, t = 0, r = 0, b = 0;
-    SpmBBoxRead(l, t, r, b);
-    {   // union with Aurora's CPU-projected box, which also sees display-list and FIFO draws
-        u16 al = 1023, ar = 0, at = 1023, ab = 0;
-        ::GXReadBoundingBox(&al, &ar, &at, &ab);
-        if (al <= ar && at <= ab) {
-            if (l > r || t > b) { l = al; r = ar; t = at; b = ab; }
-            else { l = std::min<uint16_t>(l, al); r = std::max<uint16_t>(r, ar); t = std::min<uint16_t>(t, at); b = std::max<uint16_t>(b, ab); }
-        }
-    }
-    try {
-        if (leftPtr) Memory::Write16(leftPtr, l);
-        if (topPtr) Memory::Write16(topPtr, t);
-        if (rightPtr) Memory::Write16(rightPtr, r);
-        if (bottomPtr) Memory::Write16(bottomPtr, b);
-    } catch (const Memory::AccessViolation&) {
-    }
-}
-
-// ============================================================================
-// FIFO/State Management - No-ops
-// ============================================================================
-
-extern "C" void GX__SetDirtyState_HLE() {
-    try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write32(gd + 0x5FCu, 0); } catch (...) {}
-}
-PPC_NATIVE_OVERRIDE_VOID(801f0e10, GX__SetDirtyState_HLE, (), ());
 
 extern "C" void GX__ResetWriteGatherPipe_HLE() {
     // WPAR reset - not needed on host

@@ -27,6 +27,7 @@ thread_local uint32_t sDlWritePos = 0;
 void init() {
   constexpr uint32_t initialCapacity = 64 * 1024;
   reset_cp_register_cache();
+  reset_stream_carry();
   free(detail::sBufferData);
   detail::sBufferData = static_cast<uint8_t*>(malloc(initialCapacity));
   detail::sBufferSize = 0;

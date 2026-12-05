@@ -78,6 +78,18 @@ void aurora_set_guest_write_hooks(AuroraGuestWriteGenerationCallback generation,
   aurora::g_guestWriteNotifyHook = notify;
 }
 
+void aurora_set_guest_fine_write_hook(AuroraGuestWriteGenerationCallback fineGeneration) {
+  aurora::g_guestFineWriteGenerationHook = fineGeneration;
+}
+
+void aurora_set_guest_ram_banks(const void* mem1Host, uint32_t mem1Size,
+                                const void* mem2Host, uint32_t mem2Size) {
+  aurora::g_guestMem1Host = static_cast<const uint8_t*>(mem1Host);
+  aurora::g_guestMem1Size = mem1Size;
+  aurora::g_guestMem2Host = static_cast<const uint8_t*>(mem2Host);
+  aurora::g_guestMem2Size = mem2Size;
+}
+
 namespace aurora::gfx {
 namespace {
 // SDL's create-info structs carry padding and a properties id, so hash the fields that matter.
@@ -1087,6 +1099,7 @@ void abort_frame() noexcept {
   ++gx::g_arrayUploadEpoch;  // staging rotated: earlier array uploads are gone
   for (auto& array : gx::g_gxState.arrays) {
     array.cachedRange = {};
+    array.uploadedSize = 0;
   }
   gpu::clear_present_source_override();
   end_pipeline_frame();
@@ -1151,6 +1164,7 @@ static void end_batch_impl(gpu::Encoder& cmd, bool advanceFrame) {
   ++gx::g_arrayUploadEpoch;  // staging rotated: earlier array uploads are gone
   for (auto& array : gx::g_gxState.arrays) {
     array.cachedRange = {};
+    array.uploadedSize = 0;
   }
   end_pipeline_frame();
   if (advanceFrame) {

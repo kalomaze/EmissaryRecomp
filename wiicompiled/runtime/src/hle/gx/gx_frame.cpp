@@ -1,8 +1,6 @@
 #include "gx_internal.h"
 #include "runtime_log.h"
 
-#include <cstdio>
-
 GxDisplayListState g_dlRecordState{};
 
 void BeginDisplayListRecording(uint32_t listAddr, uint32_t sizeBytes) {
@@ -18,9 +16,6 @@ void EndDisplayListRecording() {
         return;
     }
     g_dlRecordState.active = false;
-    // Publish the shadow cursor/count so the guest-visible fifo object at
-    // kDlFifoAddr matches exactly what the per-write guest updates produced
-    // before the state was cached runtime-side.
     try {
         Memory::Write32(kDlWritePtrAddr, g_dlRecordState.writePtr);
         Memory::Write32(kDlCountAddr, g_dlRecordState.count);
@@ -30,7 +25,7 @@ void EndDisplayListRecording() {
 
 void WriteDisplayListData(uint32_t val, uint32_t sizeBytes) {
     GxDisplayListState& dl = g_dlRecordState;
-    if (t_gxDrawWorker || !dl.active || dl.base == 0 || dl.size == 0 || dl.writePtr == 0) {  // gx_internal.h
+    if (!dl.active || dl.base == 0 || dl.size == 0 || dl.writePtr == 0) {
         return;
     }
     try {
@@ -51,9 +46,6 @@ void WriteDisplayListData(uint32_t val, uint32_t sizeBytes) {
         uint32_t nextPtr = writePtr + sizeBytes;
         const uint32_t end = dl.base + dl.size;
         if (nextPtr > end) {
-            // The wrap flag is read straight out of guest memory by
-            // GX__EndDisplayList_HLE, so keep writing it through. Wrapping
-            // is a once-per-overflow event, not a per-write cost.
             Memory::Write8(kDlFifoAddr + kDlWrapFlagOffset, 1);
             nextPtr = dl.base + (nextPtr - end);
         }
@@ -76,9 +68,6 @@ void BeginNextAuroraFrameWithRetry(std::chrono::milliseconds timeout) {
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    // Retry window expired: the aurora frame stays INACTIVE and every GX
-    // command until the next EnsureAuroraFrameActive is silently dropped
-    // (draws, one-shot bakes, copies). This is a frame-loss event.
     static uint32_t s_beginExpiredLogCount = 0;
     if (s_beginExpiredLogCount < 256 || (s_beginExpiredLogCount & 255) == 0) {
         RT_LOGF(RT_TAG_GX, "BeginAuroraFrame retry EXPIRED after %u attempts; frame remains inactive (n=%u)\n",
@@ -87,11 +76,7 @@ void BeginNextAuroraFrameWithRetry(std::chrono::milliseconds timeout) {
     ++s_beginExpiredLogCount;
 }
 
-// The game thread before deferring a native draw (hle/g3d_native.cpp): the frame its replay draws into is active.
-extern "C" void GX_HLE_EnsureFrameActive() { EnsureAuroraFrameActive(); }
-
 void EnsureAuroraFrameActive() {
-    if (t_gxDrawWorker) return;  // the game thread made sure of it before deferring the draw
     if (!g_auroraFrameActive.load(std::memory_order_acquire)) {
         BeginNextAuroraFrameWithRetry();
     }
