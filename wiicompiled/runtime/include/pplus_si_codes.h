@@ -24,8 +24,10 @@
 #include "brawl_dirty_memory.h"
 #include "memory.h"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 #include <dolphin/pad.h>
 
@@ -40,13 +42,27 @@ inline uint32_t BranchTarget(uint32_t at) {
 }
 
 template <size_t N>
-inline bool Applied(uint32_t at, const uint32_t (&payload)[N]) {
-    const uint32_t target = BranchTarget(at);
-    if (target < 0x80000000u || target >= 0x81800000u) return false;
+constexpr std::array<uint8_t, N * 4> ToBigEndianBytes(const uint32_t (&words)[N]) {
+    std::array<uint8_t, N * 4> out{};
     for (size_t i = 0; i < N; ++i) {
-        if (Memory::Read32(target + uint32_t(i * 4)) != payload[i]) return false;
+        out[i * 4 + 0] = static_cast<uint8_t>(words[i] >> 24);
+        out[i * 4 + 1] = static_cast<uint8_t>(words[i] >> 16);
+        out[i * 4 + 2] = static_cast<uint8_t>(words[i] >> 8);
+        out[i * 4 + 3] = static_cast<uint8_t>(words[i]);
     }
-    return true;
+    return out;
+}
+
+template <size_t N>
+inline bool Applied(uint32_t at, const std::array<uint8_t, N>& payloadBe) {
+    const uint32_t target = BranchTarget(at);
+    if (target < 0x80000000u || target > 0x81800000u - static_cast<uint32_t>(N)) return false;
+#if MKW_LEAN_MEMORY
+    const void* host = MemoryInline::LeanHost(target);
+#else
+    const void* host = Memory::GetPointer(target, static_cast<uint32_t>(N));
+#endif
+    return std::memcmp(host, payloadBe.data(), N) == 0;
 }
 
 // The payloads up to their last instruction (the handler's branch back follows).
@@ -68,6 +84,10 @@ inline constexpr uint32_t kCharacterSwitcher[] = {
     0x7C19E000, 0x40A20038, 0x7FDED214, 0x2C1E002C, 0x41A00008, 0x3BDEFFD4, 0x2C1E0000, 0x40A00008,
     0x3BDE002C, 0x7F3BF0AE, 0x9B380000, 0x3B200000, 0x9B380005, 0x9B380006, 0x4BFFFF98, 0x3BDE0001,
     0x2C1E002C, 0x41A2FF8C, 0x4BFFFFB4, 0xBB010008, 0x38210028};
+
+inline constexpr auto kHoldStartToPauseBe = ToBigEndianBytes(kHoldStartToPause);
+inline constexpr auto kDebugStartBe = ToBigEndianBytes(kDebugStart);
+inline constexpr auto kCharacterSwitcherBe = ToBigEndianBytes(kCharacterSwitcher);
 
 constexpr uint32_t kInputBuffer = 0x804DE4B0u;  // the SDK's SI input buffer: two words per channel
 constexpr uint32_t kCharacterList = 0x80583FB0u;  // 0x2C character ids
@@ -115,9 +135,9 @@ inline void SwitchCharacter(uint32_t chan, int step) {
 
 // Every channel's status as the SDK's PADRead would have it after those codes; the order is theirs.
 inline void Apply(PADStatus* statuses) {
-    const bool switcher = Applied(0x801E6CD8u, kCharacterSwitcher);
-    const bool debugStart = Applied(0x801E6D1Cu, kDebugStart);
-    const bool hold = Applied(0x801E6D24u, kHoldStartToPause);
+    const bool switcher = Applied(0x801E6CD8u, kCharacterSwitcherBe);
+    const bool debugStart = Applied(0x801E6D1Cu, kDebugStartBe);
+    const bool hold = Applied(0x801E6D24u, kHoldStartToPauseBe);
     for (uint32_t chan = 0; chan < PAD_CHANMAX; ++chan) {
         PADStatus& s = statuses[chan];
         if (s.err != PAD_ERR_NONE) continue;

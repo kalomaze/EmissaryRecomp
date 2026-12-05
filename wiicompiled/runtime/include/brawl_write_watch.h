@@ -19,7 +19,12 @@ namespace BrawlDirtyMemory {
 inline void (*restoringMarks)(uint32_t seq) = nullptr;
 inline void (*restoredWritten)() = nullptr;
 inline void MarksRestoring(uint32_t snapshotSeq) {
-    if (restoringMarks) restoringMarks(snapshotSeq); else MarksRestored(snapshotSeq);
+    if (restoringMarks) {
+        if (planRestoredMarks) planRestoredMarks(snapshotSeq);
+        restoringMarks(snapshotSeq);
+    } else {
+        MarksRestored(snapshotSeq);
+    }
 }
 inline void MarksRestoreWritten() {
     if (restoredWritten) restoredWritten();
@@ -48,9 +53,10 @@ public:
         BrawlDirtyMemory::flatBase=flatBase;
     }
     ~WriteWatch(){
-        BrawlDirtyMemory::MarksCleared();
         for (const auto& page : scanPages)
             BrawlDirtyMemory::trackedPages[page.index & 0x3FFFu].store(0, std::memory_order_release);
+        BrawlDirtyMemory::trackedEpoch.fetch_add(1, std::memory_order_acq_rel);
+        BrawlDirtyMemory::MarksCleared();
         BrawlDirtyMemory::active.store(false,std::memory_order_relaxed);
         for(auto& p:BrawlDirtyMemory::pages)p=nullptr;
         BrawlDirtyMemory::hosts.clear();
@@ -112,6 +118,7 @@ public:
     // Capture consumes all marks. Enable after the initial base image; later
     // save/restore boundaries need no second walk over clean tracking pages.
     void Enable(){
+        BrawlDirtyMemory::trackedEpoch.fetch_add(1, std::memory_order_acq_rel);
         BrawlDirtyMemory::MarksConsuming();  // its clear drops whatever marks are set
 #if MKW_LEAN_MEMORY  // lean stores mark at all times: drop what the base image already holds
         for(const auto& page:scanPages)std::memset(static_cast<void*>(page.blocks),0,1024);

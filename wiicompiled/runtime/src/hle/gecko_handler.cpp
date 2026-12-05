@@ -57,7 +57,12 @@
 #include <memory>
 #include <mutex>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 MKW_NATIVE_BODY(0x800018A8u, BrawlGecko_CodeHandler);
 
@@ -244,7 +249,12 @@ constexpr size_t kCompareAhead = 16;  // extents: the compares' targets are spre
 bool g_marksOn = false;       // mark trust: needs the hooks and a mode of 1
 bool g_hooksInstalled = false;
 std::atomic<bool> g_inPass{false};
-[[maybe_unused]] std::atomic<uint32_t> g_generation{1};  // bumped when a restore rewrites tracked memory without marking it
+[[maybe_unused]] std::atomic<uint32_t> g_trackedGen{1};  // fallback generation for tracked extents if log overflows or mid-pass
+#if MKW_LEAN_MEMORY && MKW_LEAN_DIRTY_MARKS
+std::mutex g_extClearMutex;
+std::vector<uint32_t> g_extClearedMarks;
+std::atomic<bool> g_hasExtClears{false};
+#endif
 
 struct Key {
     uint32_t r6, r7, r8, r16, so;
@@ -261,34 +271,46 @@ struct StoreRec {
 };
 struct ReadRec {
     uint32_t address, size, at;  // at: offset into the recorder's byte buffer
+    uint32_t storeSeq, dataPc;   // storeSeq: stores before this read; dataPc: non-zero for data-operand reads
 };
 struct Owner {
     uint32_t mark, extent;  // a watched mark and the extent (reads, then writes) that covers it
 };
-struct Window {
-    uint64_t mask;
-    uint32_t at, first, end;  // 8 marks from `at`, the watched ones; owners [first, end) of those marks
+// 32-byte aligned mark window (2 KiB of guest RAM): 8 bytes hot, span cold in a parallel array.
+struct Window32 {
+    uint32_t at;    // 32-byte aligned index into BrawlDirtyMemory::leanBlocks
+    uint32_t mask;  // bit k (0..31) set iff mark (at + k) is watched
+};
+struct WinSpan {
+    uint32_t first, end;  // indices into owners[first, end)
 };
 
 struct Run {
     uint32_t start = 0, end = 0, steps = 0;
     Key key{};
-    uint32_t gprWritten = 0, gpr[32] = {}, crWritten = 0, cr = 0;
+    uint32_t gprWritten = 0, crWritten = 0, cr = 0;
+    alignas(32) uint32_t gpr[32] = {};
+    alignas(32) uint32_t gprMask[32] = {};
     bool caWritten = false;
     uint32_t ca = 0;
     std::vector<Extent> reads, writes;
+    std::vector<uint32_t> readDataPc;  // parallel to reads: non-zero codePc that read this data operand
     std::vector<uint32_t> groupEnd;  // writes[j]'s stores are stores[groupEnd[j - 1], groupEnd[j])
     std::vector<StoreRec> stores;
     std::vector<uint8_t> bytes;  // the read extents' bytes, then the write extents' images
     uint64_t cost = 0, lastUse = 0;
     bool survived = false;  // replayed at least once
-    // marks: the epoch and generation the classification and the trust belong to, a flag byte per extent (reads, then
-    // writes; bit 0: always compared, bit 1: a watched mark was seen set since the last equal compare)
-    uint32_t epoch = 0, generation = 0, nAlways = 0;
-    bool allPending = true, anyPending = false;
+    // marks: the epoch, trackedEpoch, trackedGen and consumeSeq the classification belongs to, a flag byte per extent
+    // (reads, then writes; bit 0: always compared, bit 1: a watched mark was seen set since the last equal compare),
+    // and sparse pending queues so replays with few dirty extents touch only those extents.
+    uint32_t epoch = 0, trackedEpoch = 0, trackedGen = 0, classifiedSeq = 0, nAlways = 0;
+    bool allPending = true, trackedAllPending = false, anyPending = false;
     std::vector<uint8_t> flags;
-    std::vector<Owner> owners;
-    std::vector<Window> windows;
+    std::vector<uint32_t> pendingReads, pendingWrites;
+    std::vector<uint32_t> trackedExtentIndices;
+    std::vector<Owner> trackedOwners, untrackedOwners;
+    std::vector<Window32> trackedWins, untrackedWins;
+    std::vector<WinSpan> trackedSpans, untrackedSpans;
 };
 
 struct Slot {
@@ -313,7 +335,7 @@ inline const uint8_t* HostPtr(uint32_t canonical, [[maybe_unused]] uint32_t size
     return Memory::GetPointer(0x80000000u | canonical, size);
 #endif
 }
-inline bool HostEqual(uint32_t address, const uint8_t* image, uint32_t size) {
+[[gnu::always_inline]] inline bool HostEqual(uint32_t address, const uint8_t* image, uint32_t size) {
     const uint8_t* host = HostPtr(address, size);
     if (size == 4) {
         uint32_t a, b;
@@ -327,70 +349,172 @@ inline bool HostEqual(uint32_t address, const uint8_t* image, uint32_t size) {
         std::memcpy(&b, image, 8);
         return a == b;
     }
+    if (size == 2) {
+        uint16_t a, b;
+        std::memcpy(&a, host, 2);
+        std::memcpy(&b, image, 2);
+        return a == b;
+    }
+    if (size == 1) return *host == *image;
     return std::memcmp(host, image, size) == 0;
 }
 
-#if MKW_LEAN_MEMORY && MKW_LEAN_DIRTY_MARKS
-// The mark windows of a run, as the interpreter's code cache scans them: sorted mark indices grouped into 8-byte loads
-// with a byte mask. A hit flags the extents that watch a set mark.
-inline void ScanWindows(Run& run) {
-    const uint8_t* marks = BrawlDirtyMemory::leanBlocks;
-    for (const Window& w : run.windows) {
-        uint64_t v;
-        std::memcpy(&v, marks + w.at, 8);
-        if (__builtin_expect((v & w.mask) == 0, 1)) continue;
-        for (uint32_t k = w.first; k < w.end; ++k) {
-            const Owner& o = run.owners[k];
-            if (marks[o.mark] == 0) continue;
-            run.flags[o.extent] |= 2;
-            run.anyPending = true;
-        }
+// Replay a recorded store (already verified InRam at record time).
+[[gnu::always_inline]] inline void ReplayStore(const StoreRec& st) {
+    Count(g_stats.stores);
+    if (st.size == 4) {
+        if (FlatRead32(st.address) == st.value) return;
+        Count(g_stats.changed);
+        if (g_logChanges) LogChange<uint32_t>(st.address, st.value);
+        MemoryInline::FlatWrite32(st.address, st.value);
+    } else if (st.size == 2) {
+        if (FlatRead16(st.address) == static_cast<uint16_t>(st.value)) return;
+        Count(g_stats.changed);
+        if (g_logChanges) LogChange<uint16_t>(st.address, st.value);
+        MemoryInline::FlatWrite16(st.address, static_cast<uint16_t>(st.value));
+    } else {
+        if (FlatRead8(st.address) == static_cast<uint8_t>(st.value)) return;
+        Count(g_stats.changed);
+        if (g_logChanges) LogChange<uint8_t>(st.address, st.value);
+        MemoryInline::FlatWrite8(st.address, static_cast<uint8_t>(st.value));
     }
 }
 
-// An extent whose every 64-byte line is on a rollback-tracked page is compared only after one of its marks was seen
-// set; every other extent is compared at every replay.
-inline void Classify(Run& run) {
-    const size_t count = run.reads.size() + run.writes.size();
-    run.flags.assign(count, 1);
-    run.owners.clear();
-    run.windows.clear();
-    run.nAlways = static_cast<uint32_t>(count);
-    if (!g_marksOn || BrawlDirtyMemory::leanBlocks == nullptr) return;
-    const auto classify = [&](const Extent& e, size_t index) {
-        const uint32_t first = (e.address & BrawlDirtyMemory::kLeanDirtyMask) >> 6;
-        const uint32_t last = ((e.address + e.size - 1) & BrawlDirtyMemory::kLeanDirtyMask) >> 6;
-        for (uint32_t page = first >> 10; page <= (last >> 10); ++page)
-            if (!BrawlDirtyMemory::trackedPages[page & 0x3FFFu].load(std::memory_order_relaxed)) return;
-        run.flags[index] = 0;
-        --run.nAlways;
-        for (uint32_t line = first; line <= last; ++line) run.owners.push_back(Owner{line, static_cast<uint32_t>(index)});
+#if MKW_LEAN_MEMORY && MKW_LEAN_DIRTY_MARKS
+// Open-addressed power-of-2 flat hash table mapping a 64-byte mark index to a [first, end) span in a GlobalOwner array.
+struct FlatMarkTable {
+    struct Entry {
+        uint32_t mark = UINT32_MAX;
+        uint32_t first = 0, end = 0;
     };
-    for (size_t i = 0; i < run.reads.size(); ++i) classify(run.reads[i], i);
-    for (size_t j = 0; j < run.writes.size(); ++j) classify(run.writes[j], run.reads.size() + j);
-    std::sort(run.owners.begin(), run.owners.end(), [](const Owner& a, const Owner& b) {
-        return a.mark != b.mark ? a.mark < b.mark : a.extent < b.extent;
-    });
-    constexpr uint32_t kLast = static_cast<uint32_t>(BrawlDirtyMemory::kLeanDirtyBlocks) - 7u;
-    for (uint32_t k = 0; k < run.owners.size(); ++k) {
-        const uint32_t m = run.owners[k].mark;
-        if (run.windows.empty() || m - run.windows.back().at > 7u)
-            run.windows.push_back(Window{0, m < kLast ? m : kLast, k, k});
-        Window& w = run.windows.back();
-        uint8_t bytes[8];
-        std::memcpy(bytes, &w.mask, 8);
-        bytes[m - w.at] = 0xFF;
-        std::memcpy(&w.mask, bytes, 8);
-        w.end = k + 1;
+    std::vector<Entry> slots;
+    uint32_t mask = 0;
+
+    static uint32_t Hash(uint32_t mark) {
+        const uint32_t h = mark * 0x9E3779B1u;
+        return h ^ (h >> 16);
+    }
+    void Clear() {
+        slots.clear();
+        mask = 0;
+    }
+    void Reset(size_t nKeys) {
+        if (nKeys == 0) {
+            Clear();
+            return;
+        }
+        size_t cap = 64;
+        while (cap < nKeys * 2) cap <<= 1;
+        slots.assign(cap, Entry{});
+        mask = static_cast<uint32_t>(cap - 1);
+    }
+    void Insert(uint32_t mark, uint32_t first, uint32_t end) {
+        uint32_t i = Hash(mark) & mask;
+        while (slots[i].mark != UINT32_MAX) i = (i + 1u) & mask;
+        slots[i] = Entry{mark, first, end};
+    }
+    [[gnu::always_inline]] const Entry* Find(uint32_t mark) const {
+        if (mask == 0) return nullptr;
+        uint32_t i = Hash(mark) & mask;
+        for (;;) {
+            const uint32_t m = slots[i].mark;
+            if (m == mark) return &slots[i];
+            if (m == UINT32_MAX) return nullptr;
+            i = (i + 1u) & mask;
+        }
+    }
+};
+// Load 32 consecutive dirty-mark bytes at `marks + at` and return a 32-bit mask of non-zero bytes.
+[[gnu::always_inline]] inline uint32_t LoadDirtyMask32(const uint8_t* marks, uint32_t at) {
+#if defined(__AVX2__)
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(marks + at));
+    const __m256i eq = _mm256_cmpeq_epi8(v, _mm256_setzero_si256());
+    return ~static_cast<uint32_t>(_mm256_movemask_epi8(eq));
+#elif defined(__SSE2__)
+    const __m128i z = _mm_setzero_si128();
+    const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(marks + at));
+    const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(marks + at + 16));
+    const uint32_t mLo = ~static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(lo, z))) & 0xFFFFu;
+    const uint32_t mHi = ~static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(hi, z))) & 0xFFFFu;
+    return mLo | (mHi << 16);
+#else
+    uint64_t w0, w1, w2, w3;
+    std::memcpy(&w0, marks + at, 8);
+    std::memcpy(&w1, marks + at + 8, 8);
+    std::memcpy(&w2, marks + at + 16, 8);
+    std::memcpy(&w3, marks + at + 24, 8);
+    if (__builtin_expect((w0 | w1 | w2 | w3) == 0, 1)) return 0;
+    uint32_t bits = 0;
+    for (uint32_t k = 0; k < 32; ++k)
+        if (marks[at + k] != 0) bits |= 1u << k;
+    return bits;
+#endif
+}
+
+[[gnu::noinline, gnu::cold]] void FlagExtentSlow(Run& run, uint32_t extent) {
+    run.flags[extent] |= 2;
+    run.anyPending = true;
+    const uint32_t nr = static_cast<uint32_t>(run.reads.size());
+    if (extent < nr) run.pendingReads.push_back(extent);
+    else run.pendingWrites.push_back(extent - nr);
+}
+[[gnu::always_inline]] inline void FlagExtent(Run& run, uint32_t extent) {
+    if (__builtin_expect((run.flags[extent] & 2) != 0, 1)) return;
+    FlagExtentSlow(run, extent);
+}
+
+inline void BuildWindows32(const std::vector<Owner>& owners, std::vector<Window32>& wins, std::vector<WinSpan>& spans) {
+    wins.clear();
+    spans.clear();
+    for (uint32_t k = 0; k < owners.size(); ++k) {
+        const uint32_t m = owners[k].mark;
+        const uint32_t at = m & ~31u;
+        if (wins.empty() || wins.back().at != at) {
+            wins.push_back(Window32{at, 0});
+            spans.push_back(WinSpan{k, k});
+        }
+        wins.back().mask |= 1u << (m & 31u);
+        spans.back().end = k + 1;
+    }
+}
+
+// Scan 32-byte windows (unrolled 4x for L2 MLP), calling `onHit(winIndex, hitBits)` only for windows with a dirty bit.
+template <typename OnHit>
+inline void ScanWindowList32(const uint8_t* marks, const std::vector<Window32>& wins, OnHit&& onHit) {
+    const size_t n = wins.size();
+    const Window32* wp = wins.data();
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const uint32_t h0 = LoadDirtyMask32(marks, wp[i].at) & wp[i].mask;
+        const uint32_t h1 = LoadDirtyMask32(marks, wp[i + 1].at) & wp[i + 1].mask;
+        const uint32_t h2 = LoadDirtyMask32(marks, wp[i + 2].at) & wp[i + 2].mask;
+        const uint32_t h3 = LoadDirtyMask32(marks, wp[i + 3].at) & wp[i + 3].mask;
+        if (__builtin_expect((h0 | h1 | h2 | h3) == 0, 1)) continue;
+        if (h0) onHit(i, h0);
+        if (h1) onHit(i + 1, h1);
+        if (h2) onHit(i + 2, h2);
+        if (h3) onHit(i + 3, h3);
+    }
+    for (; i < n; ++i) {
+        const uint32_t h = LoadDirtyMask32(marks, wp[i].at) & wp[i].mask;
+        if (__builtin_expect(h == 0, 1)) continue;
+        onHit(i, h);
     }
 }
 #endif
+
+struct DeadR9 {
+    uint32_t address = 0, storeSeq = 0, dataPc = 0;
+    uint8_t bytes[4] = {};
+};
 
 struct Saved {
     uint32_t r[32] = {};
     uint32_t gprWritten = 0, crWritten = 0, cr = 0, xer = 0, steps = 0;
     bool caWritten = false;
     size_t reads = 0, stores = 0;
+    bool hasDeadR9 = false;
+    DeadR9 deadR9{};
 };
 
 enum class Mode : uint8_t { None, Record, Verify };
@@ -404,8 +528,11 @@ struct Planner {
     bool haveBase = false;
     uint64_t passNo = 0, useClock = 0, total = 0;
     std::vector<Slot> slots;  // open-addressing table keyed by a boundary's r15, a power of two long (or empty)
+    size_t slotMask = 0;
     size_t slotCount = 0;
     std::vector<std::unique_ptr<Run>> runs;
+    std::unordered_map<uint32_t, uint32_t> volatileHits;
+    std::unordered_set<uint32_t> volatilePcs;
     Counters c;
     // recording
     uint32_t recIndex = 0, recStart = 0, recUsed = 0, recSteps = 0;
@@ -413,13 +540,47 @@ struct Planner {
     std::vector<ReadRec> recReads;
     std::vector<uint8_t> recBytes;
     std::vector<StoreRec> recStores;
+    bool hasPendingDeadR9 = false;
+    DeadR9 pendingDeadR9{};
     Saved saved;
     // verification
     Run* vRun = nullptr;
     uint32_t vSteps = 0, vExpected[32] = {}, vExpectedCr = 0, vExpectedXer = 0;
     int vLogged = 0;
+#if MKW_LEAN_MEMORY && MKW_LEAN_DIRTY_MARKS
+    // Global mark indices: globalUntracked* maps an untracked mark to every (Run*, extent) watching it so clearing an
+    // untracked mark notifies every other run; globalTracked* is the deduplicated tracked-window table scanned by
+    // OnConsumingMarks / OnRestoredMarks. Both are flat, cache-friendly, and rebuilt lazily when runs change.
+    struct GlobalOwner {
+        uint32_t mark;
+        Run* run;
+        uint32_t extent;
+    };
+    std::vector<GlobalOwner> globalUntrackedOwners;
+    FlatMarkTable globalUntrackedMap;
+    uint32_t globalUntrackedEpoch = 0, globalUntrackedPagesEpoch = 0;
+    bool globalUntrackedDirty = true;
+    std::vector<Window32> globalTrackedWins;
+    std::vector<WinSpan> globalTrackedSpans;
+    std::vector<GlobalOwner> globalTrackedOwners;
+    FlatMarkTable globalTrackedMap;
+    uint32_t globalTrackedEpoch = 0, globalTrackedPagesEpoch = 0;
+    bool globalTrackedDirty = true;
+    std::vector<std::pair<uint32_t, uint32_t>> trackedDirtyLog;  // (consumeSeq, trackedMark)
+    std::vector<uint32_t> restoreMarksScratch;
+    bool trackedLogOverflow = false;
+#endif
 
     bool Recording() const { return mode == Mode::Record; }
+    bool IsVolatilePc(uint32_t pc) const { return pc != 0 && volatilePcs.find(pc) != volatilePcs.end(); }
+    bool NoteVolatileHit(uint32_t pc) {
+        if (pc == 0 || volatilePcs.size() >= 4096) return false;
+        if (++volatileHits[pc] >= 2) {
+            volatilePcs.insert(pc);
+            return true;
+        }
+        return false;
+    }
 
     // What the steps report.
     void Impure() {
@@ -435,10 +596,45 @@ struct Planner {
             capHit = true;
             return;
         }
-        recReads.push_back(ReadRec{Canon(address), length, static_cast<uint32_t>(recBytes.size())});
+        recReads.push_back(ReadRec{Canon(address), length, static_cast<uint32_t>(recBytes.size()),
+                                   static_cast<uint32_t>(recStores.size()), 0});
         const uint8_t* host = HostPtr(Canon(address), length);
         recBytes.insert(recBytes.end(), host, host + length);
         recUsed += length;
+    }
+    void ReadData(uint32_t address, uint32_t length, uint32_t codePc) {
+        if (mode == Mode::None) return;
+        if (mode == Mode::Verify) {
+            if (!InRam(address, length)) impure = true;
+            return;
+        }
+        if (IsVolatilePc(codePc) || !InRam(address, length)) {
+            impure = true;
+            return;
+        }
+        if (length > kMaxRunBytes - recUsed) {
+            capHit = true;
+            return;
+        }
+        recReads.push_back(ReadRec{Canon(address), length, static_cast<uint32_t>(recBytes.size()),
+                                   static_cast<uint32_t>(recStores.size()), codePc});
+        const uint8_t* host = HostPtr(Canon(address), length);
+        recBytes.insert(recBytes.end(), host, host + length);
+        recUsed += length;
+    }
+    // Deferred read for the unused r[9] = FlatRead32(r[26]) in 80 (addGr==0) / 82: only materialized if the run ends
+    // right after this step; cleared as soon as the next step enters L_198C and overwrites r[9].
+    void NoteDeadR9(uint32_t address, uint32_t codePc) {
+        if (mode != Mode::Record) return;
+        if (!InRam(address, 4)) {
+            impure = true;
+            return;
+        }
+        hasPendingDeadR9 = true;
+        pendingDeadR9.address = Canon(address);
+        pendingDeadR9.storeSeq = static_cast<uint32_t>(recStores.size());
+        pendingDeadR9.dataPc = codePc;
+        std::memcpy(pendingDeadR9.bytes, HostPtr(pendingDeadR9.address, 4), 4);
     }
     void Stored(uint32_t address, uint32_t size, uint32_t value) {
         if (mode == Mode::None) return;
@@ -462,9 +658,29 @@ struct Planner {
     void ResetAll() {
         mode = Mode::None;
         slots.clear();
+        slotMask = 0;
         slotCount = 0;
         runs.clear();
+        volatileHits.clear();
+        volatilePcs.clear();
         total = 0;
+#if MKW_LEAN_MEMORY && MKW_LEAN_DIRTY_MARKS
+        globalUntrackedOwners.clear();
+        globalUntrackedMap.Clear();
+        globalUntrackedDirty = true;
+        globalTrackedWins.clear();
+        globalTrackedSpans.clear();
+        globalTrackedOwners.clear();
+        globalTrackedMap.Clear();
+        globalTrackedDirty = true;
+        trackedDirtyLog.clear();
+        trackedLogOverflow = false;
+        if (g_hasExtClears.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(g_extClearMutex);
+            g_extClearedMarks.clear();
+            g_hasExtClears.store(false, std::memory_order_release);
+        }
+#endif
     }
     void BeginPass(uint32_t base) {
         ++c.passes;
@@ -478,16 +694,17 @@ struct Planner {
         }
     }
     static constexpr size_t kNone = ~size_t{0};
-    static size_t HashOf(uint32_t address, size_t capacity) {
-        return static_cast<size_t>((uint64_t{address >> 3} * 0x9E3779B97F4A7C15ull) >> 40) & (capacity - 1);
+    static size_t HashOf(uint32_t address, size_t mask) {
+        return static_cast<size_t>((uint64_t{address >> 3} * 0x9E3779B97F4A7C15ull) >> 40) & mask;
     }
     // The table index of the boundary at `address`, or kNone.
     size_t Find(uint32_t address) const {
-        if (slots.empty()) return kNone;
-        const size_t mask = slots.size() - 1;
-        for (size_t i = HashOf(address, slots.size());; i = (i + 1) & mask) {
-            if (!slots[i].used) return kNone;
-            if (slots[i].address == address) return i;
+        if (slotMask == 0) return kNone;
+        const size_t mask = slotMask;
+        const Slot* sp = slots.data();
+        for (size_t i = HashOf(address, mask);; i = (i + 1) & mask) {
+            if (!sp[i].used) return kNone;
+            if (sp[i].address == address) return i;
         }
     }
     // Find, adding the slot (growing the table at half load) when there is none; kNone when the table is full.
@@ -501,16 +718,17 @@ struct Planner {
             } else {
                 std::vector<Slot> old(grown);
                 old.swap(slots);
+                slotMask = grown - 1;
                 for (const Slot& s : old) {
                     if (!s.used) continue;
-                    size_t i = HashOf(s.address, slots.size());
-                    while (slots[i].used) i = (i + 1) & (slots.size() - 1);
+                    size_t i = HashOf(s.address, slotMask);
+                    while (slots[i].used) i = (i + 1) & slotMask;
                     slots[i] = s;
                 }
             }
         }
-        size_t i = HashOf(address, slots.size());
-        while (slots[i].used) i = (i + 1) & (slots.size() - 1);
+        size_t i = HashOf(address, slotMask);
+        while (slots[i].used) i = (i + 1) & slotMask;
         slots[i].used = true;
         slots[i].address = address;
         ++slotCount;
@@ -521,6 +739,255 @@ struct Planner {
         if (s.exponent < kMaxBackoffExponent) ++s.exponent;
         s.retryAt = passNo + (uint64_t{1} << s.exponent);
     }
+#if MKW_LEAN_MEMORY && MKW_LEAN_DIRTY_MARKS
+    void UnindexRun(Run* run) {
+        if (!run->untrackedOwners.empty()) globalUntrackedDirty = true;
+        if (!run->trackedOwners.empty()) globalTrackedDirty = true;
+    }
+
+    void ClassifyRun(Run& run, uint32_t epoch, uint32_t tEpoch) {
+        UnindexRun(&run);
+        const size_t count = run.reads.size() + run.writes.size();
+        run.flags.assign(count, 1);
+        run.pendingReads.clear();
+        run.pendingWrites.clear();
+        run.trackedExtentIndices.clear();
+        run.trackedOwners.clear();
+        run.untrackedOwners.clear();
+        run.trackedWins.clear();
+        run.trackedSpans.clear();
+        run.untrackedWins.clear();
+        run.untrackedSpans.clear();
+        run.nAlways = static_cast<uint32_t>(count);
+        run.allPending = true;
+        run.trackedAllPending = false;
+        run.anyPending = false;
+        run.epoch = epoch;
+        run.trackedEpoch = tEpoch;
+        run.trackedGen = g_trackedGen.load(std::memory_order_relaxed);
+        run.classifiedSeq = BrawlDirtyMemory::consumeSeq.load(std::memory_order_acquire);
+        if (!g_marksOn || BrawlDirtyMemory::leanBlocks == nullptr) return;
+        const auto classify = [&](const Extent& e, uint32_t index) {
+            const uint32_t first = (e.address & BrawlDirtyMemory::kLeanDirtyMask) >> 6;
+            const uint32_t last = ((e.address + e.size - 1) & BrawlDirtyMemory::kLeanDirtyMask) >> 6;
+            run.flags[index] = 0;
+            --run.nAlways;
+            bool hasTracked = false;
+            for (uint32_t line = first; line <= last; ++line) {
+                if (BrawlDirtyMemory::trackedPages[(line >> 10) & 0x3FFFu].load(std::memory_order_relaxed)) {
+                    run.trackedOwners.push_back(Owner{line, index});
+                    hasTracked = true;
+                } else {
+                    run.untrackedOwners.push_back(Owner{line, index});
+                }
+            }
+            if (hasTracked) run.trackedExtentIndices.push_back(index);
+        };
+        const uint32_t nr = static_cast<uint32_t>(run.reads.size());
+        for (uint32_t i = 0; i < nr; ++i) classify(run.reads[i], i);
+        for (uint32_t j = 0; j < run.writes.size(); ++j) classify(run.writes[j], nr + j);
+        const auto byMark = [](const Owner& a, const Owner& b) {
+            return a.mark != b.mark ? a.mark < b.mark : a.extent < b.extent;
+        };
+        std::sort(run.trackedOwners.begin(), run.trackedOwners.end(), byMark);
+        std::sort(run.untrackedOwners.begin(), run.untrackedOwners.end(), byMark);
+        BuildWindows32(run.trackedOwners, run.trackedWins, run.trackedSpans);
+        BuildWindows32(run.untrackedOwners, run.untrackedWins, run.untrackedSpans);
+        if (!run.untrackedOwners.empty()) globalUntrackedDirty = true;
+        if (!run.trackedOwners.empty()) globalTrackedDirty = true;
+    }
+
+    void RebuildGlobalTracked(uint32_t epoch, uint32_t tEpoch) {
+        globalTrackedWins.clear();
+        globalTrackedSpans.clear();
+        globalTrackedOwners.clear();
+        for (const auto& up : runs) {
+            Run* run = up.get();
+            if (run->epoch != epoch || run->trackedEpoch != tEpoch) continue;
+            for (const Owner& o : run->trackedOwners) globalTrackedOwners.push_back(GlobalOwner{o.mark, run, o.extent});
+        }
+        std::sort(globalTrackedOwners.begin(), globalTrackedOwners.end(), [](const GlobalOwner& a, const GlobalOwner& b) {
+            if (a.mark != b.mark) return a.mark < b.mark;
+            if (a.run != b.run) return a.run < b.run;
+            return a.extent < b.extent;
+        });
+        size_t nDistinct = 0;
+        for (uint32_t k = 0; k < globalTrackedOwners.size();) {
+            const uint32_t m = globalTrackedOwners[k].mark;
+            ++nDistinct;
+            while (k < globalTrackedOwners.size() && globalTrackedOwners[k].mark == m) ++k;
+        }
+        globalTrackedMap.Reset(nDistinct);
+        for (uint32_t k = 0; k < globalTrackedOwners.size();) {
+            const uint32_t m = globalTrackedOwners[k].mark;
+            const uint32_t first = k;
+            while (k < globalTrackedOwners.size() && globalTrackedOwners[k].mark == m) ++k;
+            globalTrackedMap.Insert(m, first, k);
+            const uint32_t at = m & ~31u;
+            if (globalTrackedWins.empty() || globalTrackedWins.back().at != at) {
+                globalTrackedWins.push_back(Window32{at, 0});
+                globalTrackedSpans.push_back(WinSpan{first, k});
+            }
+            globalTrackedWins.back().mask |= 1u << (m & 31u);
+            globalTrackedSpans.back().end = k;
+        }
+        globalTrackedEpoch = epoch;
+        globalTrackedPagesEpoch = tEpoch;
+        globalTrackedDirty = false;
+    }
+
+    void RebuildGlobalUntracked(uint32_t epoch, uint32_t tEpoch) {
+        globalUntrackedOwners.clear();
+        for (const auto& up : runs) {
+            Run* run = up.get();
+            if (run->epoch != epoch || run->trackedEpoch != tEpoch) continue;
+            for (const Owner& o : run->untrackedOwners)
+                globalUntrackedOwners.push_back(GlobalOwner{o.mark, run, o.extent});
+        }
+        std::sort(globalUntrackedOwners.begin(), globalUntrackedOwners.end(),
+                  [](const GlobalOwner& a, const GlobalOwner& b) {
+                      if (a.mark != b.mark) return a.mark < b.mark;
+                      if (a.run != b.run) return a.run < b.run;
+                      return a.extent < b.extent;
+                  });
+        size_t nDistinct = 0;
+        for (uint32_t k = 0; k < globalUntrackedOwners.size();) {
+            const uint32_t m = globalUntrackedOwners[k].mark;
+            ++nDistinct;
+            while (k < globalUntrackedOwners.size() && globalUntrackedOwners[k].mark == m) ++k;
+        }
+        globalUntrackedMap.Reset(nDistinct);
+        for (uint32_t k = 0; k < globalUntrackedOwners.size();) {
+            const uint32_t m = globalUntrackedOwners[k].mark;
+            const uint32_t first = k;
+            while (k < globalUntrackedOwners.size() && globalUntrackedOwners[k].mark == m) ++k;
+            globalUntrackedMap.Insert(m, first, k);
+        }
+        globalUntrackedEpoch = epoch;
+        globalUntrackedPagesEpoch = tEpoch;
+        globalUntrackedDirty = false;
+    }
+
+    void EnsureGlobalUntracked(uint32_t epoch, uint32_t tEpoch) {
+        if (__builtin_expect(globalUntrackedDirty || globalUntrackedEpoch != epoch ||
+                                 globalUntrackedPagesEpoch != tEpoch,
+                             0))
+            RebuildGlobalUntracked(epoch, tEpoch);
+    }
+
+    void CompactTrackedDirtyLog() {
+        std::unordered_set<uint32_t> seen;
+        size_t keep = trackedDirtyLog.size();
+        for (size_t i = trackedDirtyLog.size(); i-- > 0;)
+            if (seen.insert(trackedDirtyLog[i].second).second) trackedDirtyLog[--keep] = trackedDirtyLog[i];
+        trackedDirtyLog.erase(trackedDirtyLog.begin(), trackedDirtyLog.begin() + static_cast<std::ptrdiff_t>(keep));
+    }
+
+    void NoteTrackedDirtyMark(uint32_t seq, uint32_t mark) {
+        if (!trackedLogOverflow) {
+            trackedDirtyLog.push_back({seq, mark});
+            if (trackedDirtyLog.size() > 8192) {
+                CompactTrackedDirtyLog();
+                if (trackedDirtyLog.size() > 65536) {
+                    trackedLogOverflow = true;
+                    trackedDirtyLog.clear();
+                }
+            }
+        }
+    }
+
+    void DrainExternalClears(uint32_t epoch, uint32_t tEpoch) {
+        if (__builtin_expect(!g_hasExtClears.load(std::memory_order_acquire), 1)) return;
+        std::vector<uint32_t> drained;
+        {
+            std::lock_guard<std::mutex> lock(g_extClearMutex);
+            drained.swap(g_extClearedMarks);
+            g_hasExtClears.store(false, std::memory_order_release);
+        }
+        EnsureGlobalUntracked(epoch, tEpoch);
+        for (uint32_t m : drained) {
+            if (const auto* entry = globalUntrackedMap.Find(m)) {
+                for (uint32_t k = entry->first; k < entry->end; ++k) {
+                    const GlobalOwner& o = globalUntrackedOwners[k];
+                    FlagExtent(*o.run, o.extent);
+                }
+            }
+        }
+    }
+
+    [[gnu::noinline, gnu::cold]] void HandleTrackedHit(Run& run, size_t wi, uint32_t hit) {
+        const WinSpan sp = run.trackedSpans[wi];
+        const uint32_t base = run.trackedWins[wi].at;
+        for (uint32_t k = sp.first; k < sp.end; ++k) {
+            const Owner& o = run.trackedOwners[k];
+            if ((hit & (1u << (o.mark - base))) != 0) FlagExtent(run, o.extent);
+        }
+    }
+
+    [[gnu::noinline, gnu::cold]] void HandleUntrackedHit(Run& run, size_t wi, uint32_t hit, uint32_t epoch,
+                                                         uint32_t tEpoch) {
+        const WinSpan sp = run.untrackedSpans[wi];
+        const uint32_t base = run.untrackedWins[wi].at;
+        bool needOwnFallback = g_verify;
+        if (!g_verify) {
+            EnsureGlobalUntracked(epoch, tEpoch);
+            uint32_t cleared[32];
+            uint32_t nCleared = 0;
+            uint32_t bits = hit;
+            while (bits != 0) {
+                const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(bits));
+                bits &= bits - 1;
+                const uint32_t m = base + bit;
+                if (BrawlDirtyMemory::trackedPages[(m >> 10) & 0x3FFFu].load(std::memory_order_acquire)) {
+                    needOwnFallback = true;
+                    continue;
+                }
+                // Notify every run watching this untracked mark, then clear before any comparison runs.
+                if (const auto* entry = globalUntrackedMap.Find(m)) {
+                    for (uint32_t k = entry->first; k < entry->end; ++k) {
+                        const GlobalOwner& o = globalUntrackedOwners[k];
+                        FlagExtent(*o.run, o.extent);
+                    }
+                } else {
+                    needOwnFallback = true;
+                }
+                reinterpret_cast<std::atomic<uint8_t>*>(BrawlDirtyMemory::leanBlocks)[m].store(
+                    0, std::memory_order_relaxed);
+                cleared[nCleared++] = m;
+            }
+            if (nCleared != 0 && BrawlDirtyMemory::recheckUntrackedMark != nullptr) {
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                const std::atomic<uint64_t>* const lines = BrawlDirtyMemory::interpLines;
+                for (uint32_t i = 0; i < nCleared; ++i) {
+                    const uint32_t m = cleared[i];
+                    if (lines == nullptr ||
+                        (lines[m >> 6].load(std::memory_order_relaxed) & (uint64_t{1} << (m & 63u))) != 0)
+                        BrawlDirtyMemory::recheckUntrackedMark(m);
+                }
+            }
+        }
+        if (__builtin_expect(needOwnFallback, 0)) {
+            for (uint32_t k = sp.first; k < sp.end; ++k) {
+                const Owner& o = run.untrackedOwners[k];
+                if ((hit & (1u << (o.mark - base))) != 0) FlagExtent(run, o.extent);
+            }
+        }
+    }
+
+    void ScanRunWindows(Run& run, uint32_t epoch, uint32_t tEpoch) {
+        const uint8_t* const marks = BrawlDirtyMemory::leanBlocks;
+        if (!run.trackedWins.empty()) {
+            ScanWindowList32(marks, run.trackedWins,
+                             [&](size_t wi, uint32_t hit) { HandleTrackedHit(run, wi, hit); });
+        }
+        if (!run.untrackedWins.empty()) {
+            ScanWindowList32(marks, run.untrackedWins,
+                             [&](size_t wi, uint32_t hit) { HandleUntrackedHit(run, wi, hit, epoch, tEpoch); });
+        }
+        DrainExternalClears(epoch, tEpoch);
+    }
+#endif
+
     void RemoveRun(size_t index, Run* run) {
         Slot& s = slots[index];
         uint8_t kept = 0;
@@ -529,6 +996,9 @@ struct Planner {
         for (uint8_t i = kept; i < s.n; ++i) s.variants[i] = nullptr;
         s.n = kept;
         total -= run->cost;
+#if MKW_LEAN_MEMORY && MKW_LEAN_DIRTY_MARKS
+        UnindexRun(run);
+#endif
         for (size_t i = 0; i < runs.size(); ++i) {
             if (runs[i].get() != run) continue;
             runs[i] = std::move(runs.back());
@@ -600,6 +1070,7 @@ struct Planner {
         recStores.clear();
         recUsed = recSteps = 0;
         impure = capHit = false;
+        hasPendingDeadR9 = false;
         crWritten = 0;
         caWritten = false;
         written = 0;
@@ -607,6 +1078,7 @@ struct Planner {
         recStart = r[15];
         recKey = Key{r[6], r[7], r[8], r[16], xer & kSo};
         saved.steps = 0;
+        saved.hasDeadR9 = false;
         mode = Mode::Record;
     }
     void SaveCandidate(const uint32_t* r, uint32_t written, uint32_t cr, uint32_t xer) {
@@ -619,14 +1091,18 @@ struct Planner {
         saved.steps = ++recSteps;
         saved.reads = recReads.size();
         saved.stores = recStores.size();
+        saved.hasDeadR9 = hasPendingDeadR9;
+        if (hasPendingDeadR9) saved.deadR9 = pendingDeadR9;
     }
     void FinishRecording() {
         mode = Mode::None;
-        if (!Finalize()) Backoff(recIndex);
+        bool markedVolatile = false;
+        if (!Finalize(markedVolatile) && !markedVolatile) Backoff(recIndex);
     }
 
     // Builds the run for the saved boundary from the recorded data alone. False when there is none to keep.
-    bool Finalize() {
+    bool Finalize(bool& markedVolatile) {
+        markedVolatile = false;
         const Saved& s = saved;
         if (s.steps < 2) return false;
         auto run = std::make_unique<Run>();
@@ -636,26 +1112,84 @@ struct Planner {
         run->key = recKey;
         run->gprWritten = s.gprWritten;
         std::memcpy(run->gpr, s.r, sizeof(run->gpr));
+        for (int i = 0; i < 32; ++i) run->gprMask[i] = ((s.gprWritten >> i) & 1u) ? 0xFFFFFFFFu : 0u;
         run->crWritten = s.crWritten;
         run->cr = s.cr;
         run->caWritten = s.caWritten;
         run->ca = s.xer & kCa;
 
-        // Reads: sorted, overlapping and contiguous ones merged; two reads that disagree on a byte discard the run.
-        std::vector<uint32_t> order(s.reads);
+        // Filter out read bytes already produced by an earlier store in this run (store-to-load forwarding).
+        std::vector<std::pair<uint32_t, uint32_t>> written;
+        uint32_t minWritten = UINT32_MAX, maxWritten = 0;
+        size_t storeCursor = 0;
+        std::vector<ReadRec> effReads;
+        const size_t totalReads = s.reads + (s.hasDeadR9 ? 1u : 0u);
+        effReads.reserve(totalReads);
+        uint32_t deadR9At = 0;
+        if (s.hasDeadR9) {
+            deadR9At = static_cast<uint32_t>(recBytes.size());
+            recBytes.insert(recBytes.end(), s.deadR9.bytes, s.deadR9.bytes + 4);
+        }
+        for (size_t i = 0; i < totalReads; ++i) {
+            const ReadRec rd = (i < s.reads)
+                                   ? recReads[i]
+                                   : ReadRec{s.deadR9.address, 4, deadR9At, s.deadR9.storeSeq, s.deadR9.dataPc};
+            while (storeCursor < rd.storeSeq && storeCursor < s.stores) {
+                const StoreRec& st = recStores[storeCursor++];
+                uint32_t lo = Canon(st.address), hi = lo + st.size;
+                if (lo < minWritten) minWritten = lo;
+                if (hi > maxWritten) maxWritten = hi;
+                auto it = std::lower_bound(written.begin(), written.end(), lo,
+                                           [](const std::pair<uint32_t, uint32_t>& a, uint32_t v) { return a.second < v; });
+                auto first = it;
+                while (it != written.end() && it->first <= hi) {
+                    lo = std::min(lo, it->first);
+                    hi = std::max(hi, it->second);
+                    ++it;
+                }
+                if (first == it) {
+                    written.insert(first, {lo, hi});
+                } else {
+                    first->first = lo;
+                    first->second = hi;
+                    if (first + 1 != it) written.erase(first + 1, it);
+                }
+            }
+            if (written.empty() || rd.address >= maxWritten || rd.address + rd.size <= minWritten) {
+                effReads.push_back(rd);
+                continue;
+            }
+            uint32_t cur = rd.address;
+            const uint32_t end = rd.address + rd.size;
+            auto it = std::lower_bound(written.begin(), written.end(), cur,
+                                       [](const std::pair<uint32_t, uint32_t>& a, uint32_t v) { return a.second <= v; });
+            while (cur < end && it != written.end() && it->first < end) {
+                if (cur < it->first)
+                    effReads.push_back(ReadRec{cur, it->first - cur, rd.at + (cur - rd.address), 0, rd.dataPc});
+                cur = std::max(cur, it->second);
+                ++it;
+            }
+            if (cur < end)
+                effReads.push_back(ReadRec{cur, end - cur, rd.at + (cur - rd.address), 0, rd.dataPc});
+        }
+
+        // Reads: sorted, overlapping and contiguous ones (with matching dataPc) merged; two reads that disagree discard.
+        std::vector<uint32_t> order(effReads.size());
         for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
         std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
-            return recReads[a].address != recReads[b].address ? recReads[a].address < recReads[b].address : a < b;
+            return effReads[a].address != effReads[b].address ? effReads[a].address < effReads[b].address : a < b;
         });
         for (const uint32_t index : order) {
-            const ReadRec& rd = recReads[index];
+            const ReadRec& rd = effReads[index];
             const uint8_t* src = recBytes.data() + rd.at;
             if (!run->reads.empty()) {
                 Extent& cur = run->reads.back();
                 const uint32_t curEnd = cur.address + cur.size;
-                if (rd.address <= curEnd) {
+                const bool overlaps = rd.address < curEnd;
+                const bool contiguousSame = rd.address == curEnd && run->readDataPc.back() == rd.dataPc;
+                if (overlaps || contiguousSame) {
                     const uint32_t readEnd = rd.address + rd.size;
-                    const uint32_t overlap = rd.address < curEnd ? std::min(curEnd, readEnd) - rd.address : 0;
+                    const uint32_t overlap = overlaps ? std::min(curEnd, readEnd) - rd.address : 0;
                     if (overlap != 0 &&
                         std::memcmp(run->bytes.data() + cur.at + (rd.address - cur.address), src, overlap) != 0)
                         return false;
@@ -663,10 +1197,12 @@ struct Planner {
                         run->bytes.insert(run->bytes.end(), src + overlap, src + rd.size);
                         cur.size = readEnd - cur.address;
                     }
+                    if (run->readDataPc.back() == 0 && rd.dataPc != 0) run->readDataPc.back() = rd.dataPc;
                     continue;
                 }
             }
             run->reads.push_back(Extent{rd.address, rd.size, static_cast<uint32_t>(run->bytes.size())});
+            run->readDataPc.push_back(rd.dataPc);
             run->bytes.insert(run->bytes.end(), src, src + rd.size);
         }
 
@@ -721,11 +1257,39 @@ struct Planner {
             const uint32_t rdEnd = rd.address + rd.size, wrEnd = wr.address + wr.size;
             const uint32_t hi = std::min(rdEnd, wrEnd);
             if (lo < hi && std::memcmp(run->bytes.data() + rd.at + (lo - rd.address),
-                                       run->bytes.data() + wr.at + (lo - wr.address), hi - lo) != 0)
+                                       run->bytes.data() + wr.at + (lo - wr.address), hi - lo) != 0) {
+                if (run->readDataPc[a] != 0) markedVolatile = NoteVolatileHit(run->readDataPc[a]);
                 return false;
+            }
             if (rdEnd < wrEnd) ++a;
             else ++b;
         }
+
+#if MKW_LEAN_MEMORY && MKW_LEAN_DIRTY_MARKS
+        // Under dirty-mark trust, cap each read extent to a single 64-byte mark so a dirty line inside the code stream
+        // only re-compares its own <=64 bytes instead of a multi-kilobyte merged code-stream extent.
+        if (g_marksOn) {
+            std::vector<Extent> splitReads;
+            std::vector<uint32_t> splitPcs;
+            splitReads.reserve(run->reads.size());
+            splitPcs.reserve(run->readDataPc.size());
+            for (size_t i = 0; i < run->reads.size(); ++i) {
+                const Extent& e = run->reads[i];
+                const uint32_t pc = run->readDataPc[i];
+                uint32_t addr = e.address, rem = e.size, at = e.at;
+                while (rem != 0) {
+                    const uint32_t chunk = std::min(rem, 64u - (addr & 63u));
+                    splitReads.push_back(Extent{addr, chunk, at});
+                    splitPcs.push_back(pc);
+                    addr += chunk;
+                    at += chunk;
+                    rem -= chunk;
+                }
+            }
+            run->reads.swap(splitReads);
+            run->readDataPc.swap(splitPcs);
+        }
+#endif
 
         run->cost = sizeof(Run) + run->bytes.size() + run->stores.size() * sizeof(StoreRec) +
                     (run->reads.size() + run->writes.size()) * (sizeof(Extent) + 8);
@@ -752,32 +1316,59 @@ struct Planner {
 
     // Replays the run if every read extent still holds its bytes: the write extents are put right (their stores redone
     // where they differ) and the exit registers applied. False, with nothing changed, when a read differs.
-    bool Replay(Run& run, uint32_t* r, uint32_t& cr, uint32_t& xer) {
-        bool all = true;
-        [[maybe_unused]] const uint8_t* flags = nullptr;
+    bool Replay(Run& run, uint32_t* r, uint32_t& cr, uint32_t& xer, uint32_t& failedDataPc) {
+        failedDataPc = 0;
+        const size_t nr = run.reads.size(), nw = run.writes.size();
 #if MKW_LEAN_MEMORY && MKW_LEAN_DIRTY_MARKS
         const uint32_t epoch = BrawlDirtyMemory::markEpoch.load(std::memory_order_acquire);
-        const uint32_t generation = g_generation.load(std::memory_order_relaxed);
-        if (run.epoch != epoch) {
-            Classify(run);
-            run.epoch = epoch;
-            run.generation = generation;
-            run.allPending = true;
-        } else if (run.generation != generation) {
-            run.generation = generation;
-            run.allPending = true;
+        const uint32_t tEpoch = BrawlDirtyMemory::trackedEpoch.load(std::memory_order_acquire);
+        const uint32_t tGen = g_trackedGen.load(std::memory_order_acquire);
+        if (__builtin_expect(run.epoch != epoch || run.trackedEpoch != tEpoch, 0)) {
+            ClassifyRun(run, epoch, tEpoch);
+        } else if (__builtin_expect(run.trackedGen != tGen, 0)) {
+            run.trackedGen = tGen;
+            run.trackedAllPending = true;
         }
-        ScanWindows(run);  // here, not at the pass start: an earlier step of this pass may have written a target
-        all = run.allPending;
-        flags = run.flags.data();
-        const bool nothing = !all && !run.anyPending && run.nAlways == 0;
-#else
-        const bool nothing = false;
-#endif
-        const size_t nr = run.reads.size(), nw = run.writes.size();
-        if (nothing) {
-            c.trusted += nr + nw;
+        if (__builtin_expect(run.trackedAllPending, 0)) {
+            run.trackedAllPending = false;
+            if (!run.allPending) {
+                for (uint32_t idx : run.trackedExtentIndices) FlagExtent(run, idx);
+            }
+        }
+        ScanRunWindows(run, epoch, tEpoch);  // here, not at the pass start: an earlier step of this pass may have written a target
+        const bool all = run.allPending;
+        if (__builtin_expect(!all && run.nAlways == 0, 1)) {
+            if (__builtin_expect(!run.anyPending, 1)) {
+                c.trusted += nr + nw;
+            } else {
+                const size_t npr = run.pendingReads.size(), npw = run.pendingWrites.size();
+                for (size_t p = 0; p < npr; ++p) {
+                    const uint32_t i = run.pendingReads[p];
+                    const Extent& e = run.reads[i];
+                    ++c.compared;
+                    if (!HostEqual(e.address, run.bytes.data() + e.at, e.size)) {
+                        failedDataPc = run.readDataPc[i];
+                        return false;
+                    }
+                }
+                for (size_t p = 0; p < npw; ++p) {
+                    const uint32_t j = run.pendingWrites[p];
+                    const Extent& e = run.writes[j];
+                    ++c.compared;
+                    if (HostEqual(e.address, run.bytes.data() + e.at, e.size)) continue;
+                    ++c.rewritten;
+                    for (uint32_t k = j == 0 ? 0 : run.groupEnd[j - 1]; k < run.groupEnd[j]; ++k)
+                        ReplayStore(run.stores[k]);
+                }
+                c.trusted += (nr + nw) - (npr + npw);
+                for (uint32_t i : run.pendingReads) run.flags[i] &= 1;
+                for (uint32_t j : run.pendingWrites) run.flags[nr + j] &= 1;
+                run.pendingReads.clear();
+                run.pendingWrites.clear();
+                run.anyPending = false;
+            }
         } else {
+            const uint8_t* const flags = run.flags.data();
             for (size_t i = 0; i < nr; ++i) {
                 const Extent& e = run.reads[i];
                 if (i + kCompareAhead < nr) __builtin_prefetch(HostPtr(run.reads[i + kCompareAhead].address, 1), 0);
@@ -786,7 +1377,10 @@ struct Planner {
                     continue;
                 }
                 ++c.compared;
-                if (!HostEqual(e.address, run.bytes.data() + e.at, e.size)) return false;
+                if (!HostEqual(e.address, run.bytes.data() + e.at, e.size)) {
+                    failedDataPc = run.readDataPc[i];
+                    return false;
+                }
             }
             for (size_t j = 0; j < nw; ++j) {
                 const Extent& e = run.writes[j];
@@ -798,24 +1392,49 @@ struct Planner {
                 ++c.compared;
                 if (HostEqual(e.address, run.bytes.data() + e.at, e.size)) continue;
                 ++c.rewritten;
-                for (uint32_t k = j == 0 ? 0 : run.groupEnd[j - 1]; k < run.groupEnd[j]; ++k) {
-                    const StoreRec& st = run.stores[k];
-                    if (st.size == 4) Store32(st.address, st.value);
-                    else if (st.size == 2) Store16(st.address, st.value);
-                    else Store8(st.address, st.value);
-                }
+                for (uint32_t k = j == 0 ? 0 : run.groupEnd[j - 1]; k < run.groupEnd[j]; ++k)
+                    ReplayStore(run.stores[k]);
             }
-#if MKW_LEAN_MEMORY && MKW_LEAN_DIRTY_MARKS
             if (run.anyPending || run.allPending) {
                 for (uint8_t& f : run.flags) f &= 1;
+                run.pendingReads.clear();
+                run.pendingWrites.clear();
                 run.anyPending = run.allPending = false;
             }
-#endif
         }
+#else
+        for (size_t i = 0; i < nr; ++i) {
+            const Extent& e = run.reads[i];
+            if (i + kCompareAhead < nr) __builtin_prefetch(HostPtr(run.reads[i + kCompareAhead].address, 1), 0);
+            ++c.compared;
+            if (!HostEqual(e.address, run.bytes.data() + e.at, e.size)) {
+                failedDataPc = run.readDataPc[i];
+                return false;
+            }
+        }
+        for (size_t j = 0; j < nw; ++j) {
+            const Extent& e = run.writes[j];
+            if (j + kCompareAhead < nw) __builtin_prefetch(HostPtr(run.writes[j + kCompareAhead].address, 1), 0);
+            ++c.compared;
+            if (HostEqual(e.address, run.bytes.data() + e.at, e.size)) continue;
+            ++c.rewritten;
+            for (uint32_t k = j == 0 ? 0 : run.groupEnd[j - 1]; k < run.groupEnd[j]; ++k)
+                ReplayStore(run.stores[k]);
+        }
+#endif
+#if defined(__AVX2__)
+        for (int b = 0; b < 32; b += 8) {
+            const __m256i cur = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(r + b));
+            const __m256i nxt = _mm256_load_si256(reinterpret_cast<const __m256i*>(run.gpr + b));
+            const __m256i msk = _mm256_load_si256(reinterpret_cast<const __m256i*>(run.gprMask + b));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(r + b), _mm256_blendv_epi8(cur, nxt, msk));
+        }
+#else
         for (uint32_t m = run.gprWritten; m != 0; m &= m - 1) {
             const int i = __builtin_ctz(m);
             r[i] = run.gpr[i];
         }
+#endif
         cr = (cr & ~run.crWritten) | (run.cr & run.crWritten);
         if (run.caWritten) xer = (xer & ~kCa) | run.ca;
         return true;
@@ -849,9 +1468,9 @@ struct Planner {
                     if (run == nullptr) {
                         ++c.keyMisses;
                     } else {
-                        uint32_t before[32], beforeCr = cr, beforeXer = xer;
+                        uint32_t before[32], beforeCr = cr, beforeXer = xer, failedDataPc = 0;
                         if (g_verifyOn) std::memcpy(before, r, sizeof(before));
-                        if (Replay(*run, r, cr, xer)) {
+                        if (Replay(*run, r, cr, xer, failedDataPc)) {
                             ++c.replayed;
                             run->lastUse = ++useClock;
                             if (!run->survived) {
@@ -877,8 +1496,9 @@ struct Planner {
                         }
                         ++c.dropped;
                         const bool survived = run->survived;
+                        const bool markedVolatile = failedDataPc != 0 && NoteVolatileHit(failedDataPc);
                         RemoveRun(index, run);
-                        if (survived) {
+                        if (survived || markedVolatile) {
                             slot.exponent = 0;
                             slot.retryAt = 0;
                         } else {
@@ -903,22 +1523,104 @@ struct Planner {
 Planner g_plan;
 
 #if MKW_LEAN_MEMORY && MKW_LEAN_DIRTY_MARKS
-// BrawlDirtyMemory::planConsumingMarks: note the set marks of every run before a consume clears them.
-void OnConsumingMarks() {
+// BrawlDirtyMemory::planConsumingMarks: note the set tracked marks across all runs before a consume clears them.
+void OnConsumingMarks(uint32_t seq) {
     if (g_inPass.load(std::memory_order_acquire)) {
-        g_generation.fetch_add(1, std::memory_order_acq_rel);
+        g_trackedGen.fetch_add(1, std::memory_order_acq_rel);
         return;
     }
     const uint32_t epoch = BrawlDirtyMemory::markEpoch.load(std::memory_order_acquire);
-    for (const auto& run : g_plan.runs)
-        if (run->epoch == epoch) ScanWindows(*run);
+    const uint32_t tEpoch = BrawlDirtyMemory::trackedEpoch.load(std::memory_order_acquire);
+    if (g_plan.globalTrackedDirty || g_plan.globalTrackedEpoch != epoch || g_plan.globalTrackedPagesEpoch != tEpoch)
+        g_plan.RebuildGlobalTracked(epoch, tEpoch);
+    if (g_plan.globalTrackedWins.empty() || BrawlDirtyMemory::leanBlocks == nullptr) return;
+    const uint8_t* const marks = BrawlDirtyMemory::leanBlocks;
+    ScanWindowList32(marks, g_plan.globalTrackedWins, [&](size_t wi, uint32_t hit) {
+        const WinSpan sp = g_plan.globalTrackedSpans[wi];
+        const uint32_t base = g_plan.globalTrackedWins[wi].at;
+        uint32_t bits = hit;
+        while (bits != 0) {
+            const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(bits));
+            bits &= bits - 1;
+            g_plan.NoteTrackedDirtyMark(seq, base + bit);
+        }
+        for (uint32_t k = sp.first; k < sp.end; ++k) {
+            const Planner::GlobalOwner& o = g_plan.globalTrackedOwners[k];
+            if ((hit & (1u << (o.mark - base))) != 0) FlagExtent(*o.run, o.extent);
+        }
+    });
 }
-void OnRestoredMarks() { g_generation.fetch_add(1, std::memory_order_acq_rel); }
+
+// BrawlDirtyMemory::planRestoredMarks: rollback is about to rewrite tracked pages back to `snapshotSeq` without
+// marking them. Flag only tracked extents whose marks were written since `snapshotSeq` (or runs classified after it).
+void OnRestoredMarks(uint32_t snapshotSeq) {
+    if (g_inPass.load(std::memory_order_acquire) || g_plan.trackedLogOverflow) {
+        g_trackedGen.fetch_add(1, std::memory_order_acq_rel);
+        g_plan.trackedLogOverflow = false;
+        g_plan.trackedDirtyLog.clear();
+        return;
+    }
+    const uint32_t epoch = BrawlDirtyMemory::markEpoch.load(std::memory_order_acquire);
+    const uint32_t tEpoch = BrawlDirtyMemory::trackedEpoch.load(std::memory_order_acquire);
+    if (g_plan.globalTrackedDirty || g_plan.globalTrackedEpoch != epoch || g_plan.globalTrackedPagesEpoch != tEpoch)
+        g_plan.RebuildGlobalTracked(epoch, tEpoch);
+    const uint32_t now = BrawlDirtyMemory::consumeSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
+    for (const auto& up : g_plan.runs) {
+        if (up->epoch == epoch && up->trackedEpoch == tEpoch && up->classifiedSeq >= snapshotSeq)
+            up->trackedAllPending = true;
+    }
+    // Any tracked mark seen dirty after snapshotSeq may now revert to its snapshot value.
+    size_t first = g_plan.trackedDirtyLog.size();
+    while (first > 0 && g_plan.trackedDirtyLog[first - 1].first > snapshotSeq) --first;
+    if (first < g_plan.trackedDirtyLog.size()) {
+        auto& marksAgain = g_plan.restoreMarksScratch;
+        marksAgain.clear();
+        for (size_t i = first; i < g_plan.trackedDirtyLog.size(); ++i)
+            marksAgain.push_back(g_plan.trackedDirtyLog[i].second);
+        g_plan.trackedDirtyLog.resize(first);
+        std::sort(marksAgain.begin(), marksAgain.end());
+        marksAgain.erase(std::unique(marksAgain.begin(), marksAgain.end()), marksAgain.end());
+        for (uint32_t m : marksAgain) {
+            if (const auto* entry = g_plan.globalTrackedMap.Find(m)) {
+                for (uint32_t k = entry->first; k < entry->end; ++k) {
+                    const Planner::GlobalOwner& o = g_plan.globalTrackedOwners[k];
+                    FlagExtent(*o.run, o.extent);
+                }
+            }
+            g_plan.NoteTrackedDirtyMark(now, m);
+        }
+    }
+    // Also catch any currently dirty tracked marks (in case the caller restores without a subsequent Capture).
+    if (!g_plan.globalTrackedWins.empty() && BrawlDirtyMemory::leanBlocks != nullptr) {
+        const uint8_t* const marks = BrawlDirtyMemory::leanBlocks;
+        ScanWindowList32(marks, g_plan.globalTrackedWins, [&](size_t wi, uint32_t hit) {
+            const WinSpan sp = g_plan.globalTrackedSpans[wi];
+            const uint32_t base = g_plan.globalTrackedWins[wi].at;
+            uint32_t bits = hit;
+            while (bits != 0) {
+                const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(bits));
+                bits &= bits - 1;
+                g_plan.NoteTrackedDirtyMark(now, base + bit);
+            }
+            for (uint32_t k = sp.first; k < sp.end; ++k) {
+                const Planner::GlobalOwner& o = g_plan.globalTrackedOwners[k];
+                if ((hit & (1u << (o.mark - base))) != 0) FlagExtent(*o.run, o.extent);
+            }
+        });
+    }
+}
+
+void OnUntrackedMarkClearing(uint32_t mark) {
+    std::lock_guard<std::mutex> lock(g_extClearMutex);
+    g_extClearedMarks.push_back(mark);
+    g_hasExtClears.store(true, std::memory_order_seq_cst);
+}
 #endif
 void InstallHooks() {
 #if MKW_LEAN_MEMORY && MKW_LEAN_DIRTY_MARKS
     BrawlDirtyMemory::planConsumingMarks = &OnConsumingMarks;
     BrawlDirtyMemory::planRestoredMarks = &OnRestoredMarks;
+    BrawlDirtyMemory::planUntrackedMarkClearing = &OnUntrackedMarkClearing;
     g_hooksInstalled = true;
 #endif
     g_marksOn = g_hooksInstalled && g_mode.load() == 1;
@@ -961,6 +1663,19 @@ struct PlainRegs {
 
 }  // namespace GeckoPlan
 
+inline bool Sub1E88Matches() {
+    static constexpr uint32_t kSub1E88[16] = {
+        0x2E8A0004u, 0x553136BAu, 0x2C11003Cu, 0x7E27882Eu,
+        0x40820008u, 0x7DD17378u, 0x41960008u, 0xA2310000u,
+        0x552956BAu, 0x2C09003Cu, 0x7D27482Eu, 0x40820008u,
+        0x7DC97378u, 0x41960008u, 0xA1290000u, 0x4E800020u,
+    };
+    if (!InRam(0x80001E88u, 64)) return false;
+    for (uint32_t i = 0; i < 16; ++i)
+        if (FlatRead32(0x80001E88u + 4u * i) != kSub1E88[i]) return false;
+    return true;
+}
+
 // Plan = true is the walk with the write plan (it records and replays runs); Plan = false is the plain walk.
 template <bool Plan>
 void RunHandler(CpuContext* ctx) {
@@ -971,6 +1686,7 @@ void RunHandler(CpuContext* ctx) {
     uint32_t cr = PpcGetCr(ctx), xer = ctx->xer, ctr = ctx->ctr;
     PPC_FPR f2 = ctx->fpr[2], f3 = ctx->fpr[3];
     Prefetcher prefetch;
+    [[maybe_unused]] uint32_t codePc = 0;
 
     const auto bt = [&](int bit) { return (cr & (0x80000000u >> bit)) != 0; };
     const auto cmpw = [&](int field, uint32_t a, uint32_t b) {
@@ -1015,6 +1731,10 @@ void RunHandler(CpuContext* ctx) {
     };
     const auto readCode = [&]([[maybe_unused]] uint32_t address, [[maybe_unused]] uint32_t length) {
         if constexpr (Plan) plan.ReadCode(address, length);
+    };
+    const auto readData = [&]([[maybe_unused]] uint32_t address, [[maybe_unused]] uint32_t length,
+                              [[maybe_unused]] uint32_t codePc) {
+        if constexpr (Plan) plan.ReadData(address, length, codePc);
     };
     const auto recordingNow = [&]() -> bool {
         if constexpr (Plan) return plan.Recording();
@@ -1088,9 +1808,13 @@ void RunHandler(CpuContext* ctx) {
     r[15] += 8;
 
 L_198C:  // the next code
-    if constexpr (Plan) plan.Boundary(r.v, r.written, cr, xer);
+    if constexpr (Plan) {
+        plan.Boundary(r.v, r.written, cr, xer);
+        plan.hasPendingDeadR9 = false;
+    }
     Count(g_stats.codes);
-    if (g_logChanges) g_logCode = r[15];
+    codePc = r[15];
+    if (g_logChanges) g_logCode = codePc;
     prefetch.Advanced();
     if constexpr (Plan) {
         if (plan.Recording()) prefetch.Run(r[15], r[6], r[16]);  // otherwise the step is an isolated dynamic code
@@ -1199,16 +1923,17 @@ L_1AB4:  // 20-2E: if codes (an endif first when the address ends in 1)
     cmpw(3, r[10], 5);
     r[8] = Rlwimi(r[8], r[8], 1, 0, 30);
     if (!bt(kEq7)) goto L_1B4C;
-    impure();  // an executed if code reads its operand from memory
     if (bt(kGt3)) return bail(0x80001F90u);  // CE's range check (reached from the C types, which bail first)
     r[12] += r[3];
     if (bt(kLt3)) {
         if (bt(kLt5)) {  // 32 bits
             r[12] &= ~3u;
+            readData(r[12], 4, codePc);
             r[11] = FlatRead32(r[12]);
             goto L_1B14;
         }
         r[12] &= ~1u;  // 16 bits under a mask
+        readData(r[12], 2, codePc);
         r[11] = FlatRead16(r[12]);
     } else if (bt(kLt5)) {
         goto L_1B14;
@@ -1256,14 +1981,14 @@ L_1B84:  // 40-4E: ba / po
 L_1BB4:
     r[5] = rec(Rlwinm(r[3], 20, 31, 31));
     if (!bt(kEq0)) {
-        impure();
+        readData(r[7] + r[9], 4, codePc);
         r[9] = FlatRead32(r[7] + r[9]);
         r[4] += r[9];
     }
     if (!bt(kEq3)) r[4] = r[12] + r[4];
     cmpw(5, r[14], 1);
     if (!bt(kEq5)) {
-        impure();
+        readData(r[4], 4, codePc);
         r[4] = FlatRead32(r[4]);
     }
     r[3] = rec(Rlwinm(r[3], 12, 31, 31));
@@ -1273,7 +1998,7 @@ L_1BB4:
 L_1BF4:
     r[5] = rec(Rlwinm(r[3], 20, 31, 31));
     if (!bt(kEq0)) {
-        impure();
+        readData(r[7] + r[9], 4, codePc);
         r[9] = FlatRead32(r[7] + r[9]);
         r[4] += r[9];
     }
@@ -1299,7 +2024,7 @@ L_1C2C:  // 60-6E: repeat, return, goto, gosub
     if (bt(kGt0)) {
         st32(r[7] + r[9], r[15]);  // gosub
     } else if (!bt(kEq0)) {
-        impure();
+        readData(r[7] + r[9], 4, codePc);
         r[15] = FlatRead32(r[7] + r[9]);  // return
         goto L_198C;
     }
@@ -1316,20 +2041,23 @@ L_1C80:
         st32(r[5] + 4, r[4]);
         goto L_198C;
     }
-    impure();
+    readData(r[5] + 4, 4, codePc);
     r[9] = FlatRead32(r[5] + 4);  // execute repeat
     cmpw(0, r[9], 0);
     if (bt(kEq0)) goto L_198C;
     r[9] -= 1;
     st32(r[5] + 4, r[9]);
+    readData(r[5], 4, codePc);
     r[15] = FlatRead32(r[5]);
     goto L_198C;
 
 L_1CB8:  // 80-8E: Gecko registers
     if (!bt(kEq7)) goto L_198C;
-    impure();  // register loads, float operations and the copy's guest call
     r[11] = Rlwinm(r[3], 2, 26, 29);
     r[26] = r[7] + r[11];
+    if constexpr (Plan) {
+        if (!InRam(r[26], 4)) plan.Impure();
+    }
     r[9] = FlatRead32(r[26]);
     r[14] = Rlwinm(r[3], 12, 30, 31);
     if (bt(kEq4)) goto L_1D50;
@@ -1341,12 +2069,21 @@ L_1CB8:  // 80-8E: Gecko registers
     r[5] = rec(Rlwinm(r[3], 16, 31, 31));
     if (!bt(kEq0)) r[4] = r[12] + r[4];
     cmpw(6, r[14], 1);
-    if (bt(kEq4)) {  // 82: load
-        if (bt(kGt6)) r[4] = FlatRead32(r[4]);
-        else if (bt(kEq6)) r[4] = FlatRead16(r[4]);
-        else r[4] = FlatRead8(r[4]);
+    if (bt(kEq4)) {  // 82: load (r[9] unused, only visible if this is the run's last step)
+        if constexpr (Plan) plan.NoteDeadR9(r[26], codePc);
+        if (bt(kGt6)) {
+            readData(r[4], 4, codePc);
+            r[4] = FlatRead32(r[4]);
+        } else if (bt(kEq6)) {
+            readData(r[4], 2, codePc);
+            r[4] = FlatRead16(r[4]);
+        } else {
+            readData(r[4], 1, codePc);
+            r[4] = FlatRead8(r[4]);
+        }
         goto L_1DFC;
     }
+    readData(r[26], 4, codePc);
     r[19] = Rlwinm(r[3], 28, 20, 31);  // 84: store, repeated
 L_1D1C:
     if (bt(kGt6)) {
@@ -1366,7 +2103,11 @@ L_1D50:  // 80: set
     r[5] = rec(Rlwinm(r[3], 16, 31, 31));
     if (!bt(kEq0)) r[4] += r[12];
     r[5] = rec(r[14] & 1u);
-    if (bt(kEq0)) goto L_1DFC;
+    if (bt(kEq0)) {
+        if constexpr (Plan) plan.NoteDeadR9(r[26], codePc);
+        goto L_1DFC;
+    }
+    readData(r[26], 4, codePc);
     r[4] += r[9];
     goto L_1DFC;
 L_1D6C:  // 86/88: operation with an immediate / a register
@@ -1374,7 +2115,9 @@ L_1D6C:  // 86/88: operation with an immediate / a register
     r[14] = Rlwinm(r[4], 2, 26, 29);
     r[19] = r[7] + r[14];
     if (bt(kEq4)) r[19] = r[15] - 4;
+    readData(r[26], 4, codePc);
     r[4] = FlatRead32(r[26]);
+    readData(r[19], 4, codePc);
     r[9] = FlatRead32(r[19]);
     r[11] = rec(r[10] & 1u);
     if (!bt(kEq0)) r[26] = r[4];
@@ -1387,7 +2130,9 @@ L_1D6C:  // 86/88: operation with an immediate / a register
     cmpw(0, r[5], 9);
     if (!bt(kLt0)) goto L_1E04;
     // 0x80001DB4: b 0x80002160, the computed jump's explicit form (README)
+    readData(r[26], 4, codePc);
     r[4] = FlatRead32(r[26]);
+    readData(r[19], 4, codePc);
     r[9] = FlatRead32(r[19]);
     cmplw(0, r[5], 1);
     if (bt(kEq0)) { r[4] = r[9] * r[4]; goto L_1DFC; }
@@ -1421,6 +2166,7 @@ L_1DFC:
 L_1E04:  // 86/88 operations 9 and 10: single-precision add and multiply
     cmpw(0, r[5], 10);
     if (bt(kGt0)) goto L_198C;
+    impure();  // modifies f2/f3, which Run does not save
     f2.d = MemoryInline::FlatReadFloat32(r[26]);
     f3.d = MemoryInline::FlatReadFloat32(r[19]);
     if (bt(kEq0)) f2.d = PpcFmulsInline(f3.d, f2.d);
@@ -1431,26 +2177,65 @@ L_1E48:  // 8A/8C: memory copy
     if (!bt(kEq7)) goto L_198C;
     r[9] = Rotl(r[3], 24);
     r[14] = r[12];
-    // bl 0x80001E88: the two operands' addresses into r17 and r9 (a guest function with its own guard)
-    writeBack();
-    ctx->lr = 0x80001E58u;
-    func_80001E88(ctx);
-    readBack();
+    // bl 0x80001E88: the two operands' addresses into r17 and r9 (inline when 0x80001E88 holds the unmodified handler).
+    if (Sub1E88Matches()) {
+        readCode(0x80001E88u, 64);
+        cmpw(5, r[10], 4);
+        r[17] = Rlwinm(r[9], 6, 26, 29);
+        cmpw(0, r[17], 0x3Cu);
+        if (bt(kEq0)) {
+            if (!InRam(r[7] + 0x3Cu, 4)) impure();
+            r[17] = r[14];
+        } else {
+            readData(r[7] + r[17], 4, codePc);
+            r[17] = FlatRead32(r[7] + r[17]);
+        }
+        if (!bt(kEq5)) {
+            readData(r[17], 2, codePc);
+            r[17] = FlatRead16(r[17]);
+        }
+        r[9] = Rlwinm(r[9], 10, 26, 29);
+        cmpw(0, r[9], 0x3Cu);
+        if (bt(kEq0)) {
+            if (!InRam(r[7] + 0x3Cu, 4)) impure();
+            r[9] = r[14];
+        } else {
+            readData(r[7] + r[9], 4, codePc);
+            r[9] = FlatRead32(r[7] + r[9]);
+        }
+        if (!bt(kEq5)) {
+            readData(r[9], 2, codePc);
+            r[9] = FlatRead16(r[9]);
+        }
+    } else {
+        impure();
+        writeBack();
+        ctx->lr = 0x80001E58u;
+        func_80001E88(ctx);
+        readBack();
+    }
     if (bt(kEq4)) r[9] += r[4];
     else r[17] += r[4];
     r[4] = rec(Rlwinm(r[3], 24, 16, 31));
     r[5] = 0;
-    if (r[4] != 0 && AlreadyCopied(r[9], r[17], r[4])) {
+    if (r[4] != 0 && !recordingNow() && AlreadyCopied(r[9], r[17], r[4])) {
         // As the loop leaves it after r4 stores of the bytes already there: r10 the last byte, r5 = r4, CR0 eq.
         r[10] = FlatRead8(r[17] + r[4] - 1);
         r[5] = r[4];
         cmpw(0, r[5], r[4]);
-    }
-    while (!bt(kEq0)) {
-        r[10] = FlatRead8(r[5] + r[17]);
-        st8(r[5] + r[9], r[10]);
-        r[5] += 1;
-        cmpw(0, r[5], r[4]);
+    } else if (r[4] != 0) {
+        const uint32_t len = r[4];
+        const uint32_t srcC = GeckoPlan::Canon(r[17]), dstC = GeckoPlan::Canon(r[9]);
+        const bool bulkRead = recordingNow() && InRam(r[17], len) && InRam(r[9], len) &&
+                              (srcC + len <= dstC || dstC + len <= srcC);
+        if (bulkRead) readData(r[17], len, codePc);
+        while (!bt(kEq0)) {
+            if (!bulkRead) readData(r[5] + r[17], 1, codePc);
+            r[10] = FlatRead8(r[5] + r[17]);
+            st8(r[5] + r[9], r[10]);
+            r[5] += 1;
+            cmpw(0, r[5], r[4]);
+        }
     }
     goto L_198C;
 
