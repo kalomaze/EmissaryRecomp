@@ -48,6 +48,10 @@
 #if !defined(__SWITCH__)  // Horizon delivers no signals to user code
 #include "host_fault_context.h"
 #endif
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(__APPLE__)
+#include <dlfcn.h>
+#include <execinfo.h>
+#endif
 #include <unistd.h>
 #endif
 #if defined(__ANDROID__)
@@ -81,6 +85,7 @@ extern "C" uint8_t* aurora_load_png_rgba(const char* path, uint32_t* width, uint
 #include "dvd_root.h"
 #include "game_folder.h"
 #include "nand_path.h"
+#include "poyo_bridge.h"
 #include "abi_bridge.h"
 #include "guest_flat_memory.h"
 #include "fault_report.h"
@@ -141,6 +146,11 @@ void SetWindowIconFromFile(SDL_Window* window, const std::optional<std::filesyst
 #endif
 
 void ServiceGuestTimingDuringAuroraFrameWait() {
+#if MKW_POYO
+    // Poyo leaf hooks, MmioStore, and DmaWrite execute while Entry::inCode == 1 and cannot re-enter
+    // Engine::Call without risking a ReclaimWorldLocked deadlock.
+    if (PoyoBridge::InNonReentrantCall()) return;
+#endif
     // Aurora can block inside FIFO drains before control returns to GX HLE, for as long as a
     // whole display period. Keep VI retraces, alarms and audio moving at wall-clock cadence here
     // while still suppressing guest rescheduling and recursive Aurora work.
@@ -782,6 +792,18 @@ std::string FormatHostStackTrace(unsigned framesToSkip) {
                 symbolDisp = addr - reinterpret_cast<DWORD64>(info->entryPoint);
             }
         }
+#if MKW_POYO
+        else {
+            char poyoBuf[128]{};
+            if (PoyoBridge::FormatHostCode(static_cast<uintptr_t>(addr), poyoBuf, sizeof(poyoBuf))) {
+                out << "  ["
+                    << std::setw(2) << std::setfill('0') << static_cast<unsigned>(i)
+                    << std::setfill(' ') << "] " << poyoBuf
+                    << " (0x" << std::hex << std::uppercase << addr << std::dec << std::nouppercase << ")\n";
+                continue;
+            }
+        }
+#endif
 
         IMAGEHLP_LINE64 line{};
         line.SizeOfStruct = sizeof(line);
@@ -810,6 +832,49 @@ std::string FormatHostStackTrace(unsigned framesToSkip) {
             out << ", " << fileName << ":" << lineNumber;
         }
         out << ")\n";
+    }
+    return out.str();
+#elif (defined(__linux__) && !defined(__ANDROID__)) || defined(__APPLE__)
+    void* frames[64]{};
+    const int captured = backtrace(frames, static_cast<int>(std::size(frames)));
+    std::ostringstream out;
+    if (captured <= static_cast<int>(framesToSkip)) {
+        out << "[runtime] host stack trace unavailable (backtrace returned " << captured << ")\n";
+        return out.str();
+    }
+    out << "[runtime] host stack trace (most recent call first):\n";
+    for (int i = static_cast<int>(framesToSkip); i < captured; ++i) {
+        const auto addr = reinterpret_cast<uintptr_t>(frames[i]);
+        const unsigned idx = static_cast<unsigned>(i - static_cast<int>(framesToSkip));
+        out << "  [" << std::setw(2) << std::setfill('0') << idx << std::setfill(' ') << "] ";
+#if MKW_POYO
+        char poyoBuf[128]{};
+        if (PoyoBridge::FormatHostCode(addr, poyoBuf, sizeof(poyoBuf))) {
+            out << poyoBuf << " (0x" << std::hex << std::uppercase << addr << std::dec << std::nouppercase << ")\n";
+            continue;
+        }
+#endif
+        Dl_info dl{};
+        if (dladdr(frames[i], &dl) != 0 && (dl.dli_sname != nullptr || dl.dli_fname != nullptr)) {
+            const char* obj = dl.dli_fname ? dl.dli_fname : "?";
+            if (const char* slash = std::strrchr(obj, '/')) obj = slash + 1;
+            const uintptr_t base = reinterpret_cast<uintptr_t>(dl.dli_fbase);
+            if (dl.dli_sname != nullptr) {
+                const uintptr_t sym = reinterpret_cast<uintptr_t>(dl.dli_saddr);
+                out << obj << "!" << dl.dli_sname << " + 0x" << std::hex << std::uppercase << (addr - sym)
+                    << " (0x" << addr << ", module+0x" << (addr - base) << ")" << std::dec << std::nouppercase << "\n";
+            } else if (auto info = TranslatedFunctionRegistry::FindByHostAddress(addr)) {
+                out << obj << "!" << info->name << " + 0x" << std::hex << std::uppercase
+                    << (addr - reinterpret_cast<uintptr_t>(info->entryPoint)) << " (0x" << addr << ", PPC:0x"
+                    << std::setw(8) << std::setfill('0') << info->address << std::setfill(' ') << ")"
+                    << std::dec << std::nouppercase << "\n";
+            } else {
+                out << obj << "+0x" << std::hex << std::uppercase << (addr - base) << " (0x" << addr << ")"
+                    << std::dec << std::nouppercase << "\n";
+            }
+        } else {
+            out << "? (0x" << std::hex << std::uppercase << addr << std::dec << std::nouppercase << ")\n";
+        }
     }
     return out.str();
 #else
@@ -844,7 +909,16 @@ void WriteFatalLogImpl(std::string_view reason, std::string_view extraDetails = 
             << *missingGuestTarget << std::dec << std::endl;
     }
 
-    const CpuContext* cpu = TryGetCpuContext();
+    const CpuContext* cpu = nullptr;
+#if MKW_POYO
+    CpuContext poyoSnap{};
+    if (PoyoBridge::SnapshotCurrentCpu(poyoSnap)) {
+        cpu = &poyoSnap;
+    }
+#endif
+    if (!cpu) {
+        cpu = TryGetCpuContext();
+    }
     if (!cpu) {
         // Exceptions can unwind CpuContextScope before we get here.
         // Fall back to the persistent CPU context snapshot so fatal logs still include registers.
@@ -855,6 +929,15 @@ void WriteFatalLogImpl(std::string_view reason, std::string_view extraDetails = 
         SystemBridge::DumpCpuState(out, cpu);
     } else {
         out << "[runtime] CPU context unavailable." << std::endl;
+    }
+#if MKW_POYO
+    PoyoBridge::FormatGuestBacktrace(out);
+#endif
+    if (extraDetails.find("host stack trace") == std::string_view::npos) {
+        const std::string hostStack = FormatHostStackTrace(1);
+        if (!hostStack.empty()) {
+            out << hostStack;
+        }
     }
 
     // Guest memory snapshots so the heap/object state can be walked offline.
@@ -888,14 +971,16 @@ void RuntimeShutdownProcessTranscript() {
 namespace {
 
 void DumpHostStackTrace() {
-#if defined(_WIN32)
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__)) || defined(__APPLE__)
     static std::atomic_flag s_inProgress = ATOMIC_FLAG_INIT;
     if (s_inProgress.test_and_set()) {
         return;
     }
     const std::string trace = FormatHostStackTrace(1);
-    std::fputs(trace.c_str(), stderr);
-    std::fflush(stderr);
+    if (!trace.empty()) {
+        std::fputs(trace.c_str(), stderr);
+        std::fflush(stderr);
+    }
     s_inProgress.clear();
 #else
     RT_LOGF(RT_TAG_RUNTIME, "Host stack trace unavailable on this platform\n");
@@ -1045,6 +1130,10 @@ void RuntimeAuroraLogCallback(AuroraLogLevel level, const char* module,
 }
 
 const TranslatedFunctionInfo* ResolveEntry() {
+#if MKW_POYO
+    static TranslatedFunctionInfo start{.address = kDefaultEntryAddress, .name = "__start"};  // main.dol's entry
+    return &start;
+#endif
     const auto* entry = TranslatedFunctionRegistry::FindByAddressPtr(kDefaultEntryAddress);
     if (!entry) {
         std::ostringstream oss;
@@ -1152,19 +1241,34 @@ LONG ReportFatalSehAndExit(EXCEPTION_POINTERS* info) {
     if (reporting.test_and_set()) std::_Exit(EXIT_FAILURE);
 
     // Native faults can interrupt the allocator, streams, or window system.
-    // Inspect only the OS exception record; leave stack/guest-state traversal
-    // to a debugger rather than risking another failure while reporting.
+    // Keep everything stack-only and lock-free (FaultReport::Message + PoyoBridge async-safe lookup).
     FaultReport::Message message;
     message.Text("[runtime] FATAL native Windows exception");
     const auto* record = info ? info->ExceptionRecord : nullptr;
+    uintptr_t hostPc = 0;
+    uintptr_t faultAddr = 0;
     if (record) {
+        hostPc = reinterpret_cast<uintptr_t>(record->ExceptionAddress);
         message.Text("\n  code: ").Hex(record->ExceptionCode)
-            .Text("\n  instruction: ").Hex(reinterpret_cast<uintptr_t>(record->ExceptionAddress), sizeof(uintptr_t) * 2);
+            .Text("\n  instruction: ").Hex(hostPc, sizeof(uintptr_t) * 2);
+#if MKW_POYO
+        char codeDesc[96]{};
+        if (PoyoBridge::FormatHostCode(hostPc, codeDesc, sizeof(codeDesc))) {
+            message.Text(" [").Text(codeDesc).Text("]");
+        }
+#endif
         if ((record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION ||
              record->ExceptionCode == EXCEPTION_IN_PAGE_ERROR) && record->NumberParameters >= 2) {
             const auto access = record->ExceptionInformation[0];
+            faultAddr = static_cast<uintptr_t>(record->ExceptionInformation[1]);
             message.Text("\n  access: ").Text(access == 0 ? "read" : access == 1 ? "write" : access == 8 ? "execute" : "unknown")
-                .Text(" at ").Hex(record->ExceptionInformation[1], sizeof(uintptr_t) * 2);
+                .Text(" at ").Hex(faultAddr, sizeof(uintptr_t) * 2);
+#if MKW_POYO
+            char memDesc[96]{};
+            if (PoyoBridge::FormatHostMemory(faultAddr, memDesc, sizeof(memDesc))) {
+                message.Text(" [").Text(memDesc).Text("]");
+            }
+#endif
             if (record->ExceptionCode == EXCEPTION_IN_PAGE_ERROR && record->NumberParameters >= 3)
                 message.Text("\n  paging error: ").Hex(record->ExceptionInformation[2]);
         }
@@ -1172,26 +1276,103 @@ LONG ReportFatalSehAndExit(EXCEPTION_POINTERS* info) {
         message.Text("\n  exception record unavailable");
     }
     message.Text("\n  active guest function: ").Hex(RecompMod::CurrentTranslatedExecutionAddress());
-    message.Fatal();
+    message.Write();
+#if MKW_POYO
+    uintptr_t hostSp = 0;
+    uintptr_t hostRbx = 0;
+#if defined(_M_X64) || defined(__x86_64__)
+    if (info && info->ContextRecord) {
+        hostSp = static_cast<uintptr_t>(info->ContextRecord->Rsp);
+        hostRbx = static_cast<uintptr_t>(info->ContextRecord->Rbx);
+    }
+#elif defined(_M_ARM64) || defined(__aarch64__)
+    if (info && info->ContextRecord) {
+        hostSp = static_cast<uintptr_t>(info->ContextRecord->Sp);
+        hostRbx = static_cast<uintptr_t>(info->ContextRecord->X27);
+    }
+#endif
+    PoyoBridge::WriteCrashSummaryAsyncSafe(hostPc, hostSp, hostRbx, faultAddr);
+#else
+    (void)hostPc;
+    (void)faultAddr;
+#endif
+    TerminateProcess(GetCurrentProcess(), EXIT_FAILURE);
+    std::_Exit(EXIT_FAILURE);
 }
 
 #elif !defined(__SWITCH__)
 // POSIX has one process-wide signal handler. It attempts guest mapping recovery
 // before reporting an unhandled fault; Windows installs that recovery in GuestFlat.
 // Only async-signal-safe operations belong here: the interrupted thread may hold
-// allocator, logger, or window-system locks. Leave detailed inspection to the
-// debugger/core dump instead of risking another fault or deadlock while reporting.
-void ReportUnhandledSignalFault(int sig, void* faultAddress) {
-    constexpr char prefix[] = "Fatal memory signal at host address 0x";
-    char message[sizeof(prefix) - 1 + sizeof(uintptr_t) * 2 + 1];
-    size_t position = 0;
-    for (size_t i = 0; i < sizeof(prefix) - 1; ++i) message[position++] = prefix[i];
-    const auto address = reinterpret_cast<uintptr_t>(faultAddress);
-    for (size_t digit = sizeof(uintptr_t) * 2; digit > 0; --digit)
-        message[position++] = "0123456789abcdef"[(address >> ((digit - 1) * 4)) & 0xf];
-    message[position++] = '\n';
-    const auto ignored = write(STDERR_FILENO, message, position);
-    (void)ignored;
+// allocator, logger, or window-system locks.
+const char* PosixSignalName(int sig) noexcept {
+    switch (sig) {
+    case SIGSEGV: return "SIGSEGV";
+    case SIGBUS:  return "SIGBUS";
+    case SIGILL:  return "SIGILL";
+    case SIGFPE:  return "SIGFPE";
+    default:      return "SIGNAL";
+    }
+}
+
+void ReportUnhandledSignalFault(int sig, int siCode, void* faultAddress, const HostFault::Context& fault,
+                                const void* ucontextVoid) noexcept {
+    static std::atomic_flag s_signalReporting = ATOMIC_FLAG_INIT;
+    if (!s_signalReporting.test_and_set()) {
+        const auto hostPc = reinterpret_cast<uintptr_t>(fault.instruction);
+        const auto faultAddr = reinterpret_cast<uintptr_t>(faultAddress);
+        FaultReport::Message message;
+        message.Text("[runtime] FATAL ").Text(PosixSignalName(sig))
+            .Text(" (sig=").Decimal(static_cast<uint64_t>(sig))
+            .Text(" code=").Decimal(static_cast<uint64_t>(siCode >= 0 ? siCode : 0))
+            .Text(")\n  instruction: ").Hex(hostPc, sizeof(uintptr_t) * 2);
+#if MKW_POYO
+        char codeDesc[96]{};
+        if (hostPc != 0 && PoyoBridge::FormatHostCode(hostPc, codeDesc, sizeof(codeDesc))) {
+            message.Text(" [").Text(codeDesc).Text("]");
+        }
+#endif
+        const char* accessStr =
+            fault.access == HostFault::Access::Read    ? "read" :
+            fault.access == HostFault::Access::Write   ? "write" :
+            fault.access == HostFault::Access::Execute ? "execute" : "fault";
+        message.Text("\n  ").Text(accessStr).Text(" at ").Hex(faultAddr, sizeof(uintptr_t) * 2);
+#if MKW_POYO
+        char memDesc[96]{};
+        if (faultAddr != 0 && PoyoBridge::FormatHostMemory(faultAddr, memDesc, sizeof(memDesc))) {
+            message.Text(" [").Text(memDesc).Text("]");
+        }
+#endif
+        message.Write();
+
+#if MKW_POYO
+        uintptr_t hostSp = 0;
+        uintptr_t hostRbx = 0;
+        if (ucontextVoid != nullptr) {
+            const auto* uc = static_cast<const ucontext_t*>(ucontextVoid);
+#if defined(__linux__) && defined(__x86_64__)
+            hostSp = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RSP]);
+            hostRbx = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RBX]);
+#elif defined(__APPLE__) && defined(__x86_64__)
+            if (uc->uc_mcontext) {
+                hostSp = static_cast<uintptr_t>(uc->uc_mcontext->__ss.__rsp);
+                hostRbx = static_cast<uintptr_t>(uc->uc_mcontext->__ss.__rbx);
+            }
+#elif defined(__linux__) && defined(__aarch64__)
+            hostSp = static_cast<uintptr_t>(uc->uc_mcontext.sp);
+            hostRbx = static_cast<uintptr_t>(uc->uc_mcontext.regs[27]);
+#elif defined(__APPLE__) && defined(__aarch64__)
+            if (uc->uc_mcontext) {
+                hostSp = static_cast<uintptr_t>(arm_thread_state64_get_sp(uc->uc_mcontext->__ss));
+                hostRbx = static_cast<uintptr_t>(uc->uc_mcontext->__ss.__x[27]);
+            }
+#endif
+        }
+        PoyoBridge::WriteCrashSummaryAsyncSafe(hostPc, hostSp, hostRbx, faultAddr);
+#else
+        (void)ucontextVoid;
+#endif
+    }
     // The signal remains blocked until this handler returns; its pending default
     // delivery terminates with the original signal rather than a generic exit(1).
     if (signal(sig, SIG_DFL) == SIG_ERR || raise(sig) != 0) _exit(128 + sig);
@@ -1199,18 +1380,20 @@ void ReportUnhandledSignalFault(int sig, void* faultAddress) {
 
 void PosixMemoryFaultHandler(int sig, siginfo_t* info, void* ucontextVoid) {
     void* faultAddress = info != nullptr ? info->si_addr : nullptr;
+    const int siCode = info != nullptr ? info->si_code : 0;
     const auto fault = HostFault::Decode(ucontextVoid);
 
     // Guest-space faults are the flat memory interception mechanism (MMIO,
     // the executable-write guard, unmapped pages). Resolving one here means resuming the
     // faulting instruction, which just returning from the handler does.
     // Unknown metadata and instruction fetches must never be treated as reads.
-    if (faultAddress != nullptr && HostFault::MayRecoverDataFault(sig, info->si_code, fault) &&
+    if ((sig == SIGSEGV || sig == SIGBUS) && faultAddress != nullptr &&
+        HostFault::MayRecoverDataFault(sig, siCode, fault) &&
         GuestFlat::HandleAccessViolation(faultAddress, fault.access == HostFault::Access::Write, fault.instruction)) {
         return;
     }
 
-    ReportUnhandledSignalFault(sig, faultAddress);
+    ReportUnhandledSignalFault(sig, siCode, faultAddress, fault, ucontextVoid);
 }
 
 void InstallPosixMemoryFaultHandler() {
@@ -1228,6 +1411,10 @@ void InstallPosixMemoryFaultHandler() {
         FaultReport::Message message;
         message.Text("[runtime] FATAL installing SIGBUS handler; errno=").Decimal(errno).Fatal();
     }
+    // SIGILL / SIGFPE never enter guest memory recovery; they go straight to the
+    // async-signal-safe crash summary before re-raising the default signal.
+    (void)sigaction(SIGILL, &action, nullptr);
+    (void)sigaction(SIGFPE, &action, nullptr);
 }
 #endif
 
@@ -1235,7 +1422,14 @@ void AbortSignalHandler(int signum) {
     if (g_abortSignalHandled.test_and_set()) std::_Exit(EXIT_FAILURE);
     FaultReport::Message message;
     message.Text("[runtime] FATAL abort signal ").Decimal(signum);
-    message.Fatal();
+    message.Write();
+#if MKW_POYO
+    PoyoBridge::WriteCrashSummaryAsyncSafe(0, 0, 0, 0);
+#endif
+#if defined(_WIN32)
+    TerminateProcess(GetCurrentProcess(), EXIT_FAILURE);
+#endif
+    std::_Exit(EXIT_FAILURE);
 }
 
 } // namespace
@@ -1488,6 +1682,10 @@ int RuntimeMain(int argc, char** argv) {
         }
         SystemBridge::Initialize();
         TranslatedFunctionRegistry::Finalize();
+#if MKW_POYO
+        PoyoBridge::InstallHooks();     // the natives as Poyo hooks
+        PoyoBridge::StartPrecompile();  // queue boot AOT compiles after the hook table is complete
+#endif
 
         // Initialize Aurora (graphics backend)
         // We use auto backend (or specific if needed) and set a default window size.

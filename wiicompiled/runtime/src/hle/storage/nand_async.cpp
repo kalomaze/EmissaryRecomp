@@ -29,7 +29,7 @@ static void DispatchNandCallback(CpuContext* cpu, uint32_t callbackPtr, int32_t 
 
     // The callback signature is: void callback(int result, void* commandBlock)
     // We need to invoke it through the translated function system
-    if (!TranslatedFunctionRegistry::FindByAddressPtr(callbackPtr)) {
+    if (!IsGuestFunction(callbackPtr)) {
         LogNandError("InvokeNandCallback", "callback 0x%08X not found in registry (queued by the call returning to 0x%08X)",
                      callbackPtr, callerLr);
         return;

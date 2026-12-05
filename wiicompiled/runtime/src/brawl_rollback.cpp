@@ -18,6 +18,9 @@
 #include "gekkonet.h"
 #include "hle_stubs.h"
 #include "g3d_native.h"
+#if MKW_POYO
+#include "poyo_bridge.h"
+#endif
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -49,6 +52,9 @@ using Pads = std::array<uint8_t, 256>;
 struct Snapshot {
     int frame = -999;
     CpuContext cpu{};
+#if MKW_POYO
+    alignas(16) uint8_t poyoArch[PoyoBridge::kArchStateBytes]{};
+#endif
     std::vector<uint8_t> bytes;
     uint32_t markSeq = 0;  // BrawlDirtyMemory::consumeSeq once taken: guest memory as of that consume
 };
@@ -325,8 +331,15 @@ template<bool Write> MKW_PPC_FORCE_INLINE void TransferPacked(size_t& cursor,siz
     const auto& current=session.backing.at(cursor);
     if(count==64 && offset>=current.offset && offset<current.end && current.end-offset>=64) {
         auto* guest=current.data+offset-current.offset;
-        if constexpr(Write){std::memcpy(guest,bytes,64);GxGuestWrite::NoteRestoredRange(current.guest+uint32_t(offset-current.offset),64);}
-        else std::memcpy(bytes,guest,64);
+        if constexpr(Write) {
+            const uint32_t addr=current.guest+uint32_t(offset-current.offset);
+#if MKW_POYO
+            BrawlDirtyMemory::RestoreBytes(guest,bytes,addr&0x3FFFFFFFu,64);
+#else
+            std::memcpy(guest,bytes,64);
+#endif
+            GxGuestWrite::NoteRestoredRange(addr,64);
+        } else std::memcpy(bytes,guest,64);
         return;
     }
     auto at=session.backing.begin()+cursor;
@@ -337,12 +350,25 @@ template<bool Write> MKW_PPC_FORCE_INLINE void TransferPacked(size_t& cursor,siz
         if(at==session.backing.end() || offset<at->offset)throw std::runtime_error("snapshot outside packed memory");
         const size_t n=std::min(count,at->end-offset);
         auto* guest=at->data+offset-at->offset;
+        const uint32_t addr=at->guest+static_cast<uint32_t>(offset-at->offset);
         if(n==64) {
-            if constexpr(Write)std::memcpy(guest,bytes,64);else std::memcpy(bytes,guest,64);
+            if constexpr(Write) {
+#if MKW_POYO
+                BrawlDirtyMemory::RestoreBytes(guest,bytes,addr&0x3FFFFFFFu,64);
+#else
+                std::memcpy(guest,bytes,64);
+#endif
+            } else std::memcpy(bytes,guest,64);
         } else {
-            if constexpr(Write)std::memcpy(guest,bytes,n);else std::memcpy(bytes,guest,n);
+            if constexpr(Write) {
+#if MKW_POYO
+                BrawlDirtyMemory::RestoreBytes(guest,bytes,addr&0x3FFFFFFFu,n);
+#else
+                std::memcpy(guest,bytes,n);
+#endif
+            } else std::memcpy(bytes,guest,n);
         }
-        if constexpr(Write)GxGuestWrite::NoteRestoredRange(at->guest+uint32_t(offset-at->offset),uint32_t(n));
+        if constexpr(Write)GxGuestWrite::NoteRestoredRange(addr,uint32_t(n));
         bytes+=n;offset+=n;count-=n;
         if(count)++at;
     }
@@ -363,6 +389,9 @@ void Save(int frame,CpuContext* ctx) {
         if(differences)++session.regionDifferences;
     }
     s.frame=frame;s.cpu=*ctx;
+#if MKW_POYO
+    PoyoBridge::SaveArchState(s.poyoArch);
+#endif
     if(session.fullSnapshots || session.verifySnapshots) {
         s.bytes.clear();s.bytes.reserve(total);
         for(auto r:session.ranges) {
@@ -436,7 +465,15 @@ void Load(int frame,CpuContext* ctx) {
     } else {
         const auto& bytes=session.fullSnapshots?s.bytes:session.incremental.View(frame);
         size_t pos=0;
-        for(auto r:session.ranges){std::memcpy(Memory::GetPointer(r.addr,r.size),bytes.data()+pos,r.size);pos+=r.size;GxGuestWrite::NoteRestoredRange(r.addr,r.size);}
+        for(auto r:session.ranges){
+#if MKW_POYO
+            BrawlDirtyMemory::RestoreBytes(Memory::GetPointer(r.addr,r.size),bytes.data()+pos,r.addr&0x3FFFFFFFu,r.size);
+#else
+            std::memcpy(Memory::GetPointer(r.addr,r.size),bytes.data()+pos,r.size);
+#endif
+            pos+=r.size;
+            GxGuestWrite::NoteRestoredRange(r.addr,r.size);
+        }
         GxGuestWrite::BumpRestoredPages();
     }
     if(session.verifySnapshots) {
@@ -447,7 +484,11 @@ void Load(int frame,CpuContext* ctx) {
             pos+=r.size;
         }
     }
-    *ctx=s.cpu;++session.loads;
+    *ctx=s.cpu;
+#if MKW_POYO
+    PoyoBridge::LoadArchState(s.poyoArch);
+#endif
+    ++session.loads;
     // Capture consumed the incremental path's marks; TransferPacked restores
     // bytes directly without setting new marks. Full-copy loads skip Capture.
     if(session.writeWatch && session.fullSnapshots)session.writeWatch->Enable();session.dirtyAnchor=frame;

@@ -293,9 +293,9 @@ static void CopyToGuestAsDma(uint32_t dest, const uint8_t* data, size_t size) {
         const size_t chunk = std::min(size - done, pageLeft);
         const uintptr_t bias = MemoryInline::g_fullWritablePageBias[page];
         if (bias != 0) {
+            std::memcpy(reinterpret_cast<uint8_t*>((bias - 1u) + addr), data + done, chunk);
             BrawlDirtyMemory::Mark(addr, chunk);
             BrawlDirtyMemory::Mark(addr + static_cast<uint32_t>(chunk - 1u), 1);
-            std::memcpy(reinterpret_cast<uint8_t*>((bias - 1u) + addr), data + done, chunk);
         } else {
             for (size_t i = 0; i < chunk; ++i) {
                 Memory::Write8(addr + static_cast<uint32_t>(i), data[done + i]);
@@ -382,7 +382,7 @@ static fs::path ResolveDvdMappedHostPath(const std::string& dvdPath, const fs::p
     if (callbackPtr == 0) {
         return;
     }
-    if (!TranslatedFunctionRegistry::FindByAddressPtr(callbackPtr)) {
+    if (!IsGuestFunction(callbackPtr)) {
         return;
     }
     auto& cpu = GetPersistentCpuContext();
@@ -423,7 +423,7 @@ bool DvdProcessPendingCallbacks(CpuContext* cpu) {
             g_pendingDvdCallbacks.pop_front();
         }
         any = true;
-        if (!TranslatedFunctionRegistry::FindByAddressPtr(cb.callbackPtr)) continue;
+        if (!IsGuestFunction(cb.callbackPtr)) continue;
         CpuContext callbackCpu = cpu ? *cpu : GetPersistentCpuContext();
         callbackCpu.gpr[3] = static_cast<uint32_t>(cb.result);
         callbackCpu.gpr[4] = cb.commandBlock;
@@ -440,7 +440,7 @@ static void InvokeDvdLowCallback(uint32_t callbackPtr, int32_t result) {
     if (callbackPtr == 0) {
         return;
     }
-    if (!TranslatedFunctionRegistry::FindByAddressPtr(callbackPtr)) {
+    if (!IsGuestFunction(callbackPtr)) {
         return;
     }
     auto& cpu = GetPersistentCpuContext();
@@ -1132,7 +1132,7 @@ extern "C" void DVDInit_HLE()
 
     // Initialize the translated DVD filesystem so it can use the published FST.
     constexpr uint32_t kDvdFsInitAddress = 0x801F5ED8;
-    if (TranslatedFunctionRegistry::FindByAddressPtr(kDvdFsInitAddress)) {
+    if (IsGuestFunction(kDvdFsInitAddress)) {
         InvokeIndirectCpu(kDvdFsInitAddress, &GetPersistentCpuContext());
     }
 

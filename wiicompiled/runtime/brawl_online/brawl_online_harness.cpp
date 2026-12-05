@@ -829,18 +829,44 @@ LONG CALLBACK LastChanceHandler(EXCEPTION_POINTERS* e) {
     if (once.fetch_add(1) > 3) return EXCEPTION_CONTINUE_SEARCH;
     const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     const auto at = reinterpret_cast<uintptr_t>(e->ExceptionRecord->ExceptionAddress);
-    std::fprintf(stderr, "[brawl-online] exception 0x%08lx at 0x%llx (exe+0x%llx) thread %lu", code,
-                 (unsigned long long)at, (unsigned long long)(at - base), GetCurrentThreadId());
-    if (code == EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->NumberParameters >= 2)
-        std::fprintf(stderr, " (%s 0x%llx)", e->ExceptionRecord->ExceptionInformation[0] ? "write" : "read",
-                     (unsigned long long)e->ExceptionRecord->ExceptionInformation[1]);
+    char jitCode[96]{};
+    const bool inJit = BrawlOnlineBridge::FormatJitHostCode(at, jitCode, sizeof(jitCode));
+    std::fprintf(stderr, "[brawl-online] exception 0x%08lx at 0x%llx (%s%s0x%llx) thread %lu", code,
+                 (unsigned long long)at, inJit ? jitCode : "exe+", inJit ? ", exe+" : "",
+                 (unsigned long long)(at - base), GetCurrentThreadId());
+    uintptr_t faultAddr = 0;
+    if (code == EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->NumberParameters >= 2) {
+        faultAddr = static_cast<uintptr_t>(e->ExceptionRecord->ExceptionInformation[1]);
+        const ULONG_PTR access = e->ExceptionRecord->ExceptionInformation[0];
+        const char* accessStr = access == 0 ? "read" : access == 1 ? "write" : access == 8 ? "execute" : "fault";
+        char jitMem[96]{};
+        if (BrawlOnlineBridge::FormatJitHostMemory(faultAddr, jitMem, sizeof(jitMem))) {
+            std::fprintf(stderr, " (%s 0x%llx [%s])", accessStr, (unsigned long long)faultAddr, jitMem);
+        } else {
+            std::fprintf(stderr, " (%s 0x%llx)", accessStr, (unsigned long long)faultAddr);
+        }
+    }
     void* frames[48];
     const USHORT n = RtlCaptureStackBackTrace(0, 48, frames, nullptr);
     std::fputs(" stack:", stderr);
-    for (USHORT i = 0; i < n; ++i)
-        std::fprintf(stderr, " 0x%llx", (unsigned long long)(reinterpret_cast<uintptr_t>(frames[i]) - base));
+    for (USHORT i = 0; i < n; ++i) {
+        const auto pc = reinterpret_cast<uintptr_t>(frames[i]);
+        char frameJit[96]{};
+        if (BrawlOnlineBridge::FormatJitHostCode(pc, frameJit, sizeof(frameJit)))
+            std::fprintf(stderr, " [%s]", frameJit);
+        else
+            std::fprintf(stderr, " 0x%llx", (unsigned long long)(pc - base));
+    }
     std::fputs("\n", stderr);
     std::fflush(stderr);
+#if defined(_M_X64) || defined(__x86_64__)
+    const uintptr_t hostSp = e->ContextRecord ? static_cast<uintptr_t>(e->ContextRecord->Rsp) : 0;
+    const uintptr_t hostRbx = e->ContextRecord ? static_cast<uintptr_t>(e->ContextRecord->Rbx) : 0;
+#else
+    const uintptr_t hostSp = 0;
+    const uintptr_t hostRbx = 0;
+#endif
+    BrawlOnlineBridge::WriteJitCrashSummary(at, hostSp, hostRbx, faultAddr);
     BrawlOnlineBridge::DumpGuestCpu();
     if (const char* dir = std::getenv("BRAWL_ONLINE_CORE")) {
         char path[1024];
@@ -1059,13 +1085,23 @@ void ThreadStack(HANDLE target, const char* label, char* out, size_t size) {
         HMODULE mod = nullptr;
         char name[MAX_PATH] = "?";
         if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               reinterpret_cast<LPCSTR>(pcs[i]), &mod))
+                               reinterpret_cast<LPCSTR>(pcs[i]), &mod)) {
             GetModuleFileNameA(mod, name, sizeof(name));
-        const char* base = std::strrchr(name, '\\');
-        const int w = std::snprintf(out + used, size - used, "%s %s+0x%llx", i ? " <" : "", base ? base + 1 : name,
-                                    (unsigned long long)(pcs[i] - reinterpret_cast<uintptr_t>(mod)));
-        if (w < 0) break;
-        used += size_t(w);
+            const char* base = std::strrchr(name, '\\');
+            const int w = std::snprintf(out + used, size - used, "%s %s+0x%llx", i ? " <" : "",
+                                        base ? base + 1 : name,
+                                        (unsigned long long)(pcs[i] - reinterpret_cast<uintptr_t>(mod)));
+            if (w < 0) break;
+            used += size_t(w);
+        } else {
+            char jitName[96]{};
+            const int w = BrawlOnlineBridge::FormatJitHostCode(pcs[i], jitName, sizeof(jitName))
+                              ? std::snprintf(out + used, size - used, "%s %s", i ? " <" : "", jitName)
+                              : std::snprintf(out + used, size - used, "%s ?+0x%llx", i ? " <" : "",
+                                              (unsigned long long)pcs[i]);
+            if (w < 0) break;
+            used += size_t(w);
+        }
     }
 }
 

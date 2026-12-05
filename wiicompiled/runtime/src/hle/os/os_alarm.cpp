@@ -138,7 +138,7 @@ bool IsLikelyCodeAddress(uint32_t addr)
     if (addr == 0) {
         return false;
     }
-    if (TranslatedFunctionRegistry::FindByAddressPtr(addr)) {
+    if (IsGuestFunction(addr)) {
         return true;
     }
     return Memory::Contains(addr, 4);

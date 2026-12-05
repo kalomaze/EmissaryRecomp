@@ -1148,6 +1148,7 @@ static uint32_t ApplyFifoPacketsDirect(const uint8_t* data, uint32_t sizeBytes) 
             if (avail < 5u) break;
             const uint32_t bpWord = ReadBE32(packet + 1);
             GXApplyBPReg(static_cast<uint8_t>(bpWord >> 24), bpWord & 0x00FFFFFFu);
+            GX_HLE_NoteDrawSyncToken(bpWord);
             offset += 5u;
             continue;
         }
@@ -1282,6 +1283,7 @@ extern "C" void GX_HLE_FIFO_WritePackets_G3D(const uint8_t* data, uint32_t sizeB
             flushRun();
             const uint32_t bpWord = ReadBE32(packet + 1);
             GXApplyBPReg(static_cast<uint8_t>(bpWord >> 24), bpWord & 0x00FFFFFFu);
+            GX_HLE_NoteDrawSyncToken(bpWord);
             offset += 5u;
             continue;
         }

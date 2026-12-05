@@ -25,8 +25,12 @@
 
 #include <aurora/gfx.h>
 #include "hle_stubs.h"
+#if MKW_POYO
+#include "poyo_bridge.h"
+#endif
 
 #include <cstdio>
+#include <sstream>
 #include <exception>
 #if defined(__APPLE__)
 // The Objective-C runtime's two calls used here, declared rather than included: <objc/objc.h>'s BOOL is not the Wii
@@ -64,7 +68,13 @@ namespace {
 
 thread_local CpuContext* t_ctx = nullptr;
 std::mutex s_regs_mutex;
-std::map<const void*, CpuContext> s_saved_regs;
+struct SavedRegs {
+    CpuContext cpu{};
+#if MKW_POYO
+    alignas(16) uint8_t poyoArch[PoyoBridge::kArchStateBytes]{};
+#endif
+};
+std::map<const void*, SavedRegs> s_saved_regs;
 
 struct CtxScope {
     CpuContext* previous;
@@ -101,8 +111,13 @@ struct Snapshots {
             const size_t n = std::min(count, at->end - offset);
             uint8_t* guest = at->data + (offset - at->offset);
             if constexpr (Write) {
+                const uint32_t addr = at->guest + uint32_t(offset - at->offset);
+#if MKW_POYO
+                BrawlDirtyMemory::RestoreBytes(guest, bytes, addr & 0x3FFFFFFFu, n);
+#else
                 std::memcpy(guest, bytes, n);
-                GxGuestWrite::NoteRestoredRange(at->guest + uint32_t(offset - at->offset), uint32_t(n));
+#endif
+                GxGuestWrite::NoteRestoredRange(addr, uint32_t(n));
             } else {
                 std::memcpy(bytes, guest, n);
             }
@@ -201,22 +216,62 @@ void SetGpr(int index, uint32_t value) { Ctx().gpr[index] = value; }
 void SetLr(uint32_t value) { Ctx().lr = value; }
 void SaveRegs(const void* key) {
     std::lock_guard lock(s_regs_mutex);
-    s_saved_regs[key] = Ctx();
+    SavedRegs& entry = s_saved_regs[key];
+    entry.cpu = Ctx();
+#if MKW_POYO
+    PoyoBridge::SaveArchState(entry.poyoArch);
+#endif
 }
 void RestoreRegs(const void* key) {
     std::lock_guard lock(s_regs_mutex);
     const auto it = s_saved_regs.find(key);
-    if (it != s_saved_regs.end()) Ctx() = it->second;
+    if (it != s_saved_regs.end()) {
+        Ctx() = it->second.cpu;
+#if MKW_POYO
+        PoyoBridge::LoadArchState(it->second.poyoArch);
+#endif
+    }
 }
 
 void DumpGuestCpu() {
-    const CpuContext* c = t_ctx ? t_ctx : g_currentCpuContext;
+    const CpuContext* c = nullptr;
+#if MKW_POYO
+    CpuContext poyoSnap{};
+    if (PoyoBridge::SnapshotCurrentCpu(poyoSnap)) c = &poyoSnap;
+#endif
+    if (!c) c = t_ctx ? t_ctx : g_currentCpuContext;
     if (!c) { std::fputs("[brawl-online] no guest CPU on this thread\n", stderr); return; }
     std::fprintf(stderr, "[brawl-online] guest pc %08x lr %08x ctr %08x cr %08x\n", c->pc, c->lr, c->ctr, PpcGetCr(c));
     for (int i = 0; i < 32; i += 8)
         std::fprintf(stderr, "[brawl-online]  r%-2d %08x %08x %08x %08x %08x %08x %08x %08x\n", i, c->gpr[i], c->gpr[i + 1],
                      c->gpr[i + 2], c->gpr[i + 3], c->gpr[i + 4], c->gpr[i + 5], c->gpr[i + 6], c->gpr[i + 7]);
     std::fflush(stderr);
+}
+
+bool FormatJitHostCode(uintptr_t hostPc, char* buf, size_t size) noexcept {
+#if MKW_POYO
+    return PoyoBridge::FormatHostCode(hostPc, buf, size);
+#else
+    (void)hostPc; (void)buf; (void)size;
+    return false;
+#endif
+}
+
+bool FormatJitHostMemory(uintptr_t hostAddr, char* buf, size_t size) noexcept {
+#if MKW_POYO
+    return PoyoBridge::FormatHostMemory(hostAddr, buf, size);
+#else
+    (void)hostAddr; (void)buf; (void)size;
+    return false;
+#endif
+}
+
+void WriteJitCrashSummary(uintptr_t hostPc, uintptr_t hostSp, uintptr_t hostRbx, uintptr_t faultAddr) noexcept {
+#if MKW_POYO
+    PoyoBridge::WriteCrashSummaryAsyncSafe(hostPc, hostSp, hostRbx, faultAddr);
+#else
+    (void)hostPc; (void)hostSp; (void)hostRbx; (void)faultAddr;
+#endif
 }
 
 uint64_t TimeBase() { return DetClock::Now(); }
@@ -659,8 +714,15 @@ void RunLoop(CpuContext* ctx, Pass pass) {
             // the loop's hooks while the throttle paces it): one retrace, the game's other threads
             // and the deterministic clock run meanwhile. The loop's registers are kept.
             const CpuContext kept = *ctx;
+#if MKW_POYO
+            uint8_t keptArch[PoyoBridge::kArchStateBytes];
+            PoyoBridge::SaveArchState(keptArch);
+#endif
             InvokeIndirectCpu(0x801E892Cu, ctx);  // VIWaitForRetrace
             *ctx = kept;
+#if MKW_POYO
+            PoyoBridge::LoadArchState(keptArch);
+#endif
             return;
         }
         case B::Action::Call:

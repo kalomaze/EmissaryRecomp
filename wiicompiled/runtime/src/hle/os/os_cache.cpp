@@ -1,6 +1,7 @@
 #include "brawl_dirty_memory.h"
 // Data/instruction/locked cache maintenance HLE.
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -116,7 +117,6 @@ void FillScreenPicture(uint32_t addr, uint32_t length)
         return;
     }
     // GX RGBA8: 4x4 tiles in rows, each 32 bytes of A,R then 32 bytes of G,B for its 16 texels.
-    BrawlDirtyMemory::Mark(addr,length);
     uint8_t* out = Memory::GetPointer(addr, length);
     for (uint32_t ty = 0; ty < kHeight / 4; ++ty) {
         for (uint32_t tx = 0; tx < kWidth / 4; ++tx, out += 64) {
@@ -129,6 +129,7 @@ void FillScreenPicture(uint32_t addr, uint32_t length)
             }
         }
     }
+    BrawlDirtyMemory::Mark(addr, length);
 }
 
 extern "C" void DCStoreRange_HLE(uint32_t addr, uint32_t length)
@@ -151,6 +152,7 @@ PPC_NATIVE_OVERRIDE_VOID(801D76BC, DCInvalidateRange_HLE, (uint32_t addr, uint32
 PPC_NATIVE_OVERRIDE_VOID(801D76E8, DCFlushRange_HLE, (uint32_t addr, uint32_t length), (addr, length));
 PPC_NATIVE_OVERRIDE_VOID(801D7718, DCStoreRange_HLE, (uint32_t addr, uint32_t length), (addr, length));
 PPC_NATIVE_OVERRIDE_VOID(801D7748, DCFlushRangeNoSync_HLE, (uint32_t addr, uint32_t length), (addr, length));
+PPC_NATIVE_OVERRIDE_VOID(801D7774, DCStoreRangeNoSync_801a16b8, (uint32_t addr, uint32_t length), (addr, length));
 
 // ----------------------------------------------------------------------------
 // CPU Cache Maintenance Stubs (DC/IC/LC)
@@ -191,8 +193,8 @@ bool CopyGuestRange(uint32_t dstAddr, uint32_t srcAddr, uint32_t len, const char
     try {
         auto* dst = ::Memory::GetPointer(dstAddr, len);
         auto* src = ::Memory::GetPointer(srcAddr, len);
-        BrawlDirtyMemory::Mark(dstAddr,len);
         std::memmove(dst, src, len);
+        BrawlDirtyMemory::Mark(dstAddr, len);
         return true;
     } catch (const ::Memory::AccessViolation& e) {
         RT_LOG(RT_TAG_OS) << opName << ": memory access failed @0x" << std::hex << e.address()
@@ -201,7 +203,64 @@ bool CopyGuestRange(uint32_t dstAddr, uint32_t srcAddr, uint32_t len, const char
     }
 }
 
+bool CopyLockedCache(uint32_t ramAddr, uint32_t lcTag, uint32_t bytes, bool toCache, const char* opName)
+{
+    if (bytes == 0) {
+        return true;
+    }
+    const uint32_t memAddr = 0x80000000u | ((ramAddr & 0x1FFFFFFFu) & ~(kCacheOpLineSize - 1u));
+    uint32_t lcOff = (lcTag & ~(kCacheOpLineSize - 1u)) & 0x3FFFFu;
+    uint32_t remaining = bytes;
+    uint32_t curMem = memAddr;
+    while (remaining != 0) {
+        const uint32_t chunk = std::min(remaining, 0x40000u - lcOff);
+        const uint32_t lcAddr = 0xE0000000u | lcOff;
+        if (!CopyGuestRange(toCache ? lcAddr : curMem, toCache ? curMem : lcAddr, chunk, opName)) {
+            return false;
+        }
+        curMem += chunk;
+        lcOff = (lcOff + chunk) & 0x3FFFFu;
+        remaining -= chunk;
+    }
+    if (!toCache) {
+        GxNotifyGuestRamDmaWrite(memAddr, bytes);
+    }
+    return true;
+}
+
 } // namespace
+
+extern "C" void LCLoadBlocks_Brawl_HLE(uint32_t destTag, uint32_t srcAddr, uint32_t numBlocks)
+{
+    const uint32_t bytes = DecodeLcBlockCount(numBlocks) * kCacheOpLineSize;
+    CopyLockedCache(srcAddr, destTag, bytes, /*toCache=*/true, "LCLoadBlocks");
+}
+
+extern "C" void LCStoreBlocks_Brawl_HLE(uint32_t destAddr, uint32_t srcTag, uint32_t numBlocks)
+{
+    const uint32_t bytes = DecodeLcBlockCount(numBlocks) * kCacheOpLineSize;
+    CopyLockedCache(destAddr, srcTag, bytes, /*toCache=*/false, "LCStoreBlocks");
+}
+
+extern "C" uint32_t LCLoadData_Brawl_HLE(uint32_t destTag, uint32_t srcAddr, uint32_t len)
+{
+    const uint32_t blocks = (len + (kCacheOpLineSize - 1u)) >> 5;
+    if (blocks == 0) {
+        return 0;
+    }
+    CopyLockedCache(srcAddr, destTag, blocks * kCacheOpLineSize, /*toCache=*/true, "LCLoadData");
+    return (blocks + (kLcOpMaxBlocksPerTransfer - 1u)) >> 7;
+}
+
+extern "C" uint32_t LCStoreData_Brawl_HLE(uint32_t destAddr, uint32_t srcTag, uint32_t len)
+{
+    const uint32_t blocks = (len + (kCacheOpLineSize - 1u)) >> 5;
+    if (blocks == 0) {
+        return 0;
+    }
+    CopyLockedCache(destAddr, srcTag, blocks * kCacheOpLineSize, /*toCache=*/false, "LCStoreData");
+    return (blocks + (kLcOpMaxBlocksPerTransfer - 1u)) >> 7;
+}
 
 extern "C" void DCZeroRange_HLE(CpuContext* ctx)
 {
@@ -215,8 +274,8 @@ extern "C" void DCZeroRange_HLE(CpuContext* ctx)
     const uint32_t alignedLen = AlignUp32((addr - alignedAddr) + len);
     try {
         auto* dst = ::Memory::GetPointer(alignedAddr, alignedLen);
-        BrawlDirtyMemory::Mark(alignedAddr,alignedLen);
         std::memset(dst, 0, alignedLen);
+        BrawlDirtyMemory::Mark(alignedAddr, alignedLen);
         GxNotifyGuestRamDmaWrite(alignedAddr, alignedLen);
     } catch (const ::Memory::AccessViolation& e) {
         RT_LOG(RT_TAG_OS) << "DCZeroRange: memory access failed @0x" << std::hex << e.address()
@@ -275,10 +334,28 @@ extern "C" void LCQueueWait_HLE_801a1988(CpuContext*)
     // Synchronous HLE copy completes immediately.
 }
 
+#if MKW_POYO
+#include "poyo_bridge.h"
+extern "C" void ICInvalidateRange_HLE(uint32_t addr, uint32_t length)
+{
+    if (length != 0) {
+        PoyoBridge::IcInvalidate(addr, length);
+    }
+}
+#endif
+
 PPC_NATIVE_OVERRIDE_VOID(801d76a8, Cache_Maintenance_Stub, (), ()); // DCEnable
 PPC_NATIVE_OVERRIDE_VOID(801d77a0, DCZeroRange_HLE, (CpuContext* ctx), (ctx)); // DCZeroRange
+#if MKW_POYO
+PPC_NATIVE_OVERRIDE_VOID(801d77cc, ICInvalidateRange_HLE, (uint32_t addr, uint32_t length), (addr, length)); // ICInvalidateRange
+#else
 PPC_NATIVE_OVERRIDE_VOID(801d77cc, Cache_Maintenance_Stub, (), ()); // ICInvalidateRange
+#endif
 PPC_NATIVE_OVERRIDE_VOID(801d7800, Cache_Maintenance_Stub, (), ()); // ICFlashInvalidate
 PPC_NATIVE_OVERRIDE_VOID(801d7810, Cache_Maintenance_Stub, (), ()); // ICEnable
 PPC_NATIVE_OVERRIDE_VOID(801d7928, Cache_Maintenance_Stub, (), ()); // LCDisable
+PPC_NATIVE_OVERRIDE_VOID(801d7950, LCLoadBlocks_Brawl_HLE, (uint32_t destTag, uint32_t srcAddr, uint32_t numBlocks), (destTag, srcAddr, numBlocks)); // LCLoadBlocks
+PPC_NATIVE_OVERRIDE_VOID(801d7974, LCStoreBlocks_Brawl_HLE, (uint32_t destAddr, uint32_t srcTag, uint32_t numBlocks), (destAddr, srcTag, numBlocks)); // LCStoreBlocks
+PPC_NATIVE_OVERRIDE(801d7998, LCLoadData_Brawl_HLE, uint32_t, (uint32_t destTag, uint32_t srcAddr, uint32_t len), (destTag, srcAddr, len)); // LCLoadData
+PPC_NATIVE_OVERRIDE(801d7a38, LCStoreData_Brawl_HLE, uint32_t, (uint32_t destAddr, uint32_t srcTag, uint32_t len), (destAddr, srcTag, len)); // LCStoreData
 PPC_NATIVE_OVERRIDE_VOID(801d7c40, Cache_Maintenance_Stub, (), ()); // OS____CacheInit

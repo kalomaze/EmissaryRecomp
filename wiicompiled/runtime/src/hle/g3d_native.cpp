@@ -337,9 +337,9 @@ inline uint16_t R16(uint32_t a) { return MemoryInline::FlatRead16(a); }
 inline int16_t RS16(uint32_t a) { return static_cast<int16_t>(MemoryInline::FlatRead16(a)); }
 inline uint8_t R8(uint32_t a) { return MemoryInline::FlatRead8(a); }
 inline int8_t RS8(uint32_t a) { return static_cast<int8_t>(MemoryInline::FlatRead8(a)); }
-inline void W32(uint32_t a, uint32_t v) { MemoryInline::FlatWriteRam32(a, v); }
-inline void W16(uint32_t a, uint16_t v) { MemoryInline::FlatWriteRam16(a, v); }
-inline void W8(uint32_t a, uint8_t v) { MemoryInline::FlatWriteRam8(a, v); }
+inline void W32(uint32_t a, uint32_t v) { MemoryInline::FlatWrite32(a, v); }
+inline void W16(uint32_t a, uint16_t v) { MemoryInline::FlatWrite16(a, v); }
+inline void W8(uint32_t a, uint8_t v) { MemoryInline::FlatWrite8(a, v); }
 // A guest offset field (nw4r ofs_to_ptr): 0 means none.
 inline uint32_t Ofs(uint32_t base, uint32_t field) {
     const int32_t o = RS32(base + field);
@@ -1291,7 +1291,12 @@ bool s_compiled = true;  // G3D_NATIVE_COMPILED (default on)
 // makes the same calls in the same order. 1: replayed at once on the game thread (checks that the recording is
 // complete: frames must be identical to G3D_NATIVE_ASYNC=0).
 // ---------------------------------------------------------------------------------------------------------------
+#if MKW_POYO
+// Under Poyo with early present, inline native draws avoid DrawWorker spin + end_frame GX-sync stalls (-0.13 ms/update).
+int s_async = 0;
+#else
 int s_async = 2;  // G3D_NATIVE_ASYNC (default 2 = draw worker + vertex-state carry, the verified/timed mode; 0 = inline)
+#endif
 bool s_carry = true;  // G3D_NATIVE_CARRY (async 2): the worker carries the vertex state (0: the game thread mirrors it)
 bool s_takeBackMirror = true;  // G3D_NATIVE_TAKEBACK: mirror (default) or wait (MaterializeVertexState)
 uint64_t s_pendingFirst = 0;   // game thread: the first deferred job since it last took the vertex state back

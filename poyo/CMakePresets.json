@@ -1,0 +1,48 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "base", "hidden": true, "generator": "Ninja",
+      "binaryDir": "${sourceDir}/../build/poyo/${presetName}"
+    },
+    {
+      "name": "native-base", "hidden": true, "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_EXE_LINKER_FLAGS": "-fuse-ld=lld", "CMAKE_SHARED_LINKER_FLAGS": "-fuse-ld=lld"
+      }
+    },
+    { "name": "x64", "inherits": "native-base", "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" } },
+    { "name": "x64-debug", "inherits": "native-base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" } },
+    { "name": "x64-asan", "inherits": "native-base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "POYO_SANITIZE": "address,undefined" } },
+    { "name": "x64-tsan", "inherits": "native-base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "POYO_SANITIZE": "thread" } },
+    { "name": "a64-linux", "inherits": "base",
+      "toolchainFile": "${sourceDir}/cmake/toolchain-a64-linux.cmake",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" } },
+    { "name": "a64-macos", "inherits": "base",
+      "toolchainFile": "${sourceDir}/cmake/toolchain-a64-macos.cmake",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" } },
+    { "name": "win64", "inherits": "base",
+      "toolchainFile": "${sourceDir}/cmake/toolchain-win64.cmake",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" } }
+  ],
+  "buildPresets": [
+    { "name": "x64", "configurePreset": "x64" },
+    { "name": "x64-debug", "configurePreset": "x64-debug" },
+    { "name": "x64-asan", "configurePreset": "x64-asan" },
+    { "name": "x64-tsan", "configurePreset": "x64-tsan" },
+    { "name": "a64-linux", "configurePreset": "a64-linux" },
+    { "name": "a64-macos", "configurePreset": "a64-macos" },
+    { "name": "win64", "configurePreset": "win64" }
+  ],
+  "testPresets": [
+    { "name": "x64", "configurePreset": "x64", "output": { "outputOnFailure": true } },
+    { "name": "x64-debug", "configurePreset": "x64-debug", "output": { "outputOnFailure": true } },
+    { "name": "x64-asan", "configurePreset": "x64-asan", "output": { "outputOnFailure": true } },
+    { "name": "x64-tsan", "configurePreset": "x64-tsan", "output": { "outputOnFailure": true } },
+    { "name": "a64-linux", "configurePreset": "a64-linux", "output": { "outputOnFailure": true } },
+    { "name": "win64", "configurePreset": "win64", "output": { "outputOnFailure": true } }
+  ]
+}
