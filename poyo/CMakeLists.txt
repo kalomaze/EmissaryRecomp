@@ -1,0 +1,46 @@
+# Poyo: a PowerPC 750CL (Broadway) AOT + JIT recompilation engine. Standalone with zero third-party dependencies;
+# everything needed to build it is in this tree. Explicit source lists per module; no globbing.
+cmake_minimum_required(VERSION 3.24)
+project(poyo LANGUAGES CXX)
+
+if(PROJECT_IS_TOP_LEVEL)
+  set(CMAKE_CXX_STANDARD 20)
+  set(CMAKE_CXX_STANDARD_REQUIRED ON)
+  set(CMAKE_CXX_EXTENSIONS OFF)
+  set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+  if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "" FORCE)
+  endif()
+endif()
+
+option(POYO_BUILD_TESTS "Build the Poyo tests" ${PROJECT_IS_TOP_LEVEL})
+option(POYO_BUILD_TOOLS "Build the Poyo CLI tools" ${PROJECT_IS_TOP_LEVEL})
+set(POYO_SANITIZE "" CACHE STRING "Sanitizers: empty, 'address,undefined' or 'thread'")
+option(POYO_WERROR "Treat warnings as errors" ${PROJECT_IS_TOP_LEVEL})
+
+include(cmake/PoyoTargets.cmake)
+if(POYO_BUILD_TESTS)
+  enable_testing()
+endif()
+
+# Host architecture, for the backend selection.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  set(POYO_HOST_X64 ON)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+  set(POYO_HOST_A64 ON)
+else()
+  message(FATAL_ERROR "Poyo: unsupported host processor ${CMAKE_SYSTEM_PROCESSOR}")
+endif()
+
+add_subdirectory(src/base)
+add_subdirectory(src/isa)
+add_subdirectory(src/interp)
+add_subdirectory(src/mem)
+add_subdirectory(src/ir)
+add_subdirectory(src/frontend)
+add_subdirectory(src/backend)
+add_subdirectory(src/runtime)
+add_subdirectory(src/loader)
+if(POYO_BUILD_TOOLS)
+  add_subdirectory(tools/poyo_dump)
+endif()

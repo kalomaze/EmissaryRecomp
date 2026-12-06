@@ -2,19 +2,20 @@
 
 set(DATA_INIT_FILE "${MKW_RUNTIME_SOURCE_DIR}/../generated/data_sections_init.cpp")
 set(DATA_INIT_BLOB_ASM "${MKW_RUNTIME_SOURCE_DIR}/../generated/data_sections_init_blobs.S")
-if(EXISTS "${DATA_INIT_FILE}")
+# MKW_POYO: no translation; main.dol is read from the disc at run time (src/poyo/poyo_bridge.cpp).
+if(EXISTS "${DATA_INIT_FILE}" AND NOT MKW_POYO)
     list(APPEND SOURCES "${DATA_INIT_FILE}")
 endif()
 # Crash-report symbolization table emitted by generate-data-init. The stub
 # (deliberately outside the globbed src/ tree so it is never picked up twice)
 # keeps link succeeding when the generated table has not been produced yet.
 set(GUEST_SYMBOL_TABLE_FILE "${MKW_RUNTIME_SOURCE_DIR}/../generated/guest_symbol_table.cpp")
-if(EXISTS "${GUEST_SYMBOL_TABLE_FILE}")
+if(EXISTS "${GUEST_SYMBOL_TABLE_FILE}" AND NOT MKW_POYO)
     list(APPEND SOURCES "${GUEST_SYMBOL_TABLE_FILE}")
 else()
     list(APPEND SOURCES "${MKW_RUNTIME_SOURCE_DIR}/cmake/guest_symbol_table_stub.cpp")
 endif()
-if(EXISTS "${DATA_INIT_BLOB_ASM}")
+if(EXISTS "${DATA_INIT_BLOB_ASM}" AND NOT MKW_POYO)
     enable_language(ASM)
     set_source_files_properties("${DATA_INIT_BLOB_ASM}" PROPERTIES LANGUAGE ASM SKIP_UNITY_BUILD_INCLUSION ON)
     list(APPEND SOURCES "${DATA_INIT_BLOB_ASM}")
@@ -38,6 +39,9 @@ function(mkw_apply_translated_compile_options target)
 endfunction()
 
 function(mkw_configure_object_target target)
+    if(MKW_POYO)  # generated/RuntimeConfig.h (CMakeLists.txt), before the workspace root
+        target_include_directories(${target} PRIVATE "${CMAKE_BINARY_DIR}/poyo-config")
+    endif()
     target_include_directories(${target} PRIVATE
         "${MKW_RUNTIME_SOURCE_DIR}/include"
         "${MKW_RUNTIME_SOURCE_DIR}/src"
@@ -219,6 +223,20 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
     endif()
 endif()
 
+if(MKW_POYO)
+    # The bridge to Poyo (src/poyo): the runtime's headers and Poyo's (whose src/ is on its include path), no
+    # unity batch, no precompiled header.
+    add_library(mkw_poyo_bridge OBJECT ${MKW_POYO_SOURCES})
+    mkw_configure_object_target(mkw_poyo_bridge)
+    target_compile_features(mkw_poyo_bridge PRIVATE cxx_std_20)
+    set_target_properties(mkw_poyo_bridge PROPERTIES UNITY_BUILD OFF CXX_STANDARD 20)
+    target_link_libraries(mkw_poyo_bridge PRIVATE poyo_runtime poyo_loader mkw_platform mkw::toml11 aurora::gx)
+    mkw_apply_common_compile_options(mkw_poyo_bridge)
+    if(BRAWL_ONLINE_ROOT)
+        target_compile_definitions(mkw_poyo_bridge PRIVATE MKW_BRAWL_ONLINE_CORE=1)
+    endif()
+    add_library(mkw_base_shared INTERFACE)
+else()
 if(NOT MKW_BASE_COMMON_SHARDS)
     message(FATAL_ERROR "Translator build graph contains no shared base shards")
 endif()
@@ -226,6 +244,7 @@ endif()
 add_library(mkw_base_shared STATIC ${MKW_BASE_COMMON_SHARDS})
 mkw_configure_translated_target(mkw_base_shared)
 target_precompile_headers(mkw_base_shared PRIVATE "${MKW_RUNTIME_SOURCE_DIR}/include/mkw_pch.h")
+endif()
 
 
 
@@ -255,11 +274,24 @@ function(mkw_configure_product target)
         set(mkw_gate_objdump "objdump")
     endif()
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    if(MKW_POYO)
+        # Nothing translated, no expansion gate. The bridge, Poyo, and the Gecko code handler Poyo runs (data
+        # read at start-up: Sys/Gecko/codehandler.bin beside the executable).
+        target_sources(${target} PRIVATE $<TARGET_OBJECTS:mkw_poyo_bridge>)
+        target_link_libraries(${target} PRIVATE poyo_runtime poyo_loader)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${target}>/Sys/Gecko"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${MKW_RUNTIME_SOURCE_DIR}/../projects/brawl/gecko/codehandler.bin"
+                "$<TARGET_FILE_DIR:${target}>/Sys/Gecko/codehandler.bin"
+            VERBATIM)
+    else()
     add_custom_command(TARGET ${target} POST_BUILD
         COMMAND "${Python3_EXECUTABLE}" "${MKW_RUNTIME_SOURCE_DIR}/cmake/expansion_gate.py" "$<TARGET_FILE:${target}>"
                 "${MKW_RUNTIME_SOURCE_DIR}/../generated/base_translation_output.json" "${mkw_gate_objdump}"
                 "${MKW_MAX_EXPANSION}" "${mkw_gate_mode}"
         VERBATIM)
+    endif()
     target_link_libraries(${target} PRIVATE GekkoNet)
     if(TARGET mkw_brawl_online_core)
         # Brawl Online's core and its region sets (Dolphin's Data/Sys/Rollback) beside the executable.
@@ -475,7 +507,12 @@ endif()
 add_custom_target(mkw_release DEPENDS WiiCompiled)
 
 set(MKW_ALL_BUILD_TARGETS
-    mkw_runtime_common mkw_base_shared WiiCompiled)
+    mkw_runtime_common WiiCompiled)
+if(MKW_POYO)
+    list(APPEND MKW_ALL_BUILD_TARGETS mkw_poyo_bridge)
+else()
+    list(APPEND MKW_ALL_BUILD_TARGETS mkw_base_shared)
+endif()
 foreach(target IN LISTS MKW_ALL_BUILD_TARGETS)
     if(TARGET ${target} AND MKW_BASELINE_ARCH_FLAG)
         target_compile_options(${target} PRIVATE ${MKW_BASELINE_ARCH_FLAG})

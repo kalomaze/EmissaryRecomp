@@ -120,8 +120,8 @@ static bool WriteGuestBytes(uint32_t address, uint32_t size, const uint8_t* data
         return false;
     }
     uint8_t* out = Memory::GetPointer(address, dataSize);
-    BrawlDirtyMemory::Mark(address,dataSize);
     std::memcpy(out, data, dataSize);
+    BrawlDirtyMemory::Mark(address, dataSize);
     return true;
 }
 

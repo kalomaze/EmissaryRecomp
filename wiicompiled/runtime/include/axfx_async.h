@@ -12,5 +12,6 @@
 namespace AxfxAsync {
 
 void Join();
+void EffectsChanged();
 
 }  // namespace AxfxAsync

@@ -4,6 +4,33 @@
 
 #include "guest_code_patch.h"
 
+#if MKW_POYO
+// Poyo compiles what guest memory holds and drops code a store changes (its write tracking): no write traps, no
+// pristine copies, no interpreter routing, no code variants. Every entry point is a no-op.
+#include "abi_bridge.h"
+#include "poyo_bridge.h"
+namespace GuestCodePatch {
+void Protect(uint32_t, uint32_t, const char*) {}
+bool NoteWrite(uint32_t) { return false; }
+void Sync() {}
+void SyncFrame() {}
+void ResetPristine(uint32_t, uint32_t) {}
+void RecordPatch(uint32_t, uint32_t) {}
+void Reapply(uint32_t, uint32_t) {}
+bool Active() { return false; }
+void ReleaseBaked() {}
+void RunPatched(CpuContext* ctx, uint32_t address) { PoyoBridge::CallGuest(address, ctx); }
+void (*ContinuationAt(uint32_t))(CpuContext*) { return nullptr; }
+bool ContinuationPossibleAt(uint32_t) { return false; }
+void ModuleLinkedInPlace(uint32_t, uint32_t) {}
+void InterpretFromEnvironment() {}
+void InterpretReplacedModule(uint32_t, uint32_t, const char*) {}
+void InterpretForHooks(uint32_t, const char*) {}
+void RedirectModule(uint32_t, uint32_t, uint32_t, const char*) {}
+void ClearRedirect(uint32_t) {}
+}  // namespace GuestCodePatch
+#else
+
 #include "abi_bridge.h"
 #include "guest_flat_memory.h"
 #include "hz_perf.h"
@@ -1460,3 +1487,4 @@ void RunPatchedGeneral(CpuContext* ctx, uint32_t address) {
 }  // namespace
 
 } // namespace GuestCodePatch
+#endif  // MKW_POYO

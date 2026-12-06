@@ -6,6 +6,9 @@
 #include "game_graphics_options.h"
 #include "runtime_log.h"
 #include "ppc_interpreter.h"
+#if MKW_POYO
+#include "poyo_bridge.h"
+#endif
 
 #include <array>
 #include <atomic>
@@ -408,6 +411,10 @@ public:
     // Look up a registered function by host (native) address.
     // This enables stack trace symbolication for translated functions.
     static std::optional<TranslatedFunctionInfo> FindByHostAddress(uintptr_t hostAddr);
+#if MKW_POYO
+    // Every published winner (after Finalize): Poyo hooks the natives (poyo_bridge.cpp).
+    static std::vector<const TranslatedFunctionInfo*> PublishedWinners();
+#endif
 
 private:
     // Memo miss: resolve against the header-inline generated table first; only dynamically
@@ -547,6 +554,11 @@ inline bool RunCodeVariantAt(uint32_t target, CpuContext* cpu) {
 // Guest code without a translation (code a mod placed in memory, or an address the translation missed) runs its code
 // variant or in the interpreter; only a target that is not guest memory at all is fatal.
 inline void RunUntranslatedOrFail(uint32_t target, CpuContext* cpu) {
+#if MKW_POYO
+    if (target == 0) ReportMissingCpuTarget(target, cpu);
+    PoyoBridge::CallGuest(target, cpu);  // all guest code runs on Poyo
+    return;
+#endif
     if (RunCodeVariantAt(target, cpu)) return;
     if (PpcInterpreter::Enabled() && PpcInterpreter::CanRun(target)) {
         PpcInterpreter::Run(cpu, target);
@@ -725,12 +737,30 @@ inline void InvokeDirectCpu<0x801DEC90u>(CpuContext* ctx) {
     OSUnlockMutex_HLE(cpu);
 }
 
+// Whether the runtime may call guest code at `address` (a callback a native was handed): a translated or native
+// function, and under Poyo any word-aligned guest code address (nothing is registered there: Poyo runs what memory
+// holds).
+inline bool IsGuestFunction(uint32_t address) {
+#if MKW_POYO
+    if (address >= 0x80000000u && address < 0xA0000000u && (address & 3u) == 0 && Memory::Contains(address, 4)) {
+        return true;
+    }
+#endif
+    return TranslatedFunctionRegistry::FindByAddressPtr(address) != nullptr;
+}
+
 // Indirect jump (bctr without link) - used for switch tables.
 inline void InvokeIndirectJump(uint32_t target, CpuContext* ctx) {
     // Use the caller's context, not the persistent global context!
     // This is essential for tail calls via bctr where the 'this' pointer (r3)
     // must be passed correctly to the target function.
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
+#if MKW_POYO
+    // A native is called here as it is; any other target is guest code, which Poyo runs.
+    if (TryDispatchResolvedCpuTarget(TranslatedFunctionRegistry::FindByAddressPtr(target), cpu)) return;
+    RunUntranslatedOrFail(target, cpu);
+    return;
+#endif
     if (TryDispatchRawCpuTarget(TranslatedFunctionRegistry::FindRawByAddressPtr(target), cpu)) {
         return;
     }
@@ -786,9 +816,11 @@ inline void InvokeIndirectCpu(uint32_t target, CpuContext* ctx) {
     if (target == 0) {
         ReportMissingCpuTarget(target, cpu);
     }
+#if !MKW_POYO  // no generated raw dispatch table: natives are in the registry, everything else is guest code
     if (TryDispatchRawCpuTarget(TranslatedFunctionRegistry::FindRawByAddressPtr(target), cpu)) {
         return;
     }
+#endif
     if (TryDispatchResolvedCpuTarget(TranslatedFunctionRegistry::FindByAddressPtr(target), cpu)) {
         return;
     }

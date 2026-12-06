@@ -128,7 +128,51 @@ BRAWL_DIRTY_MEMORY_SLOW inline void LeanMarkRange(uint32_t canonical,size_t size
             if(guardChunks[c]!=0) { GuardedLinesTest(canonical,size); break; }
 }
 #endif
+#if MKW_POYO
+// Poyo (poyo_bridge.h): a host write into a page Poyo compiled code from drops the code that decoded those bytes.
+// codePolicy is Poyo's store policy (one byte per 4 KiB of the window; kPolicyCode = 2), set by Memory::Init.
+// guardedCodeMin..guardedCodeMax is main.dol's canonical .text span so writes into uncompiled hooked native bodies
+// still refresh NativeCodeIntact() guards.
+inline uint8_t* codePolicy=nullptr;
+inline uint32_t guardedCodeMin=UINT32_MAX;
+inline uint32_t guardedCodeMax=0;
+void PoyoCodeWritten(uint32_t canonical,size_t size);  // src/poyo/poyo_bridge.cpp
+void PoyoCodeRestored(uint32_t canonical,size_t size);  // src/poyo/poyo_bridge.cpp
+inline bool TouchesGuardedCode(uint32_t canonical,size_t size) {
+    if(guardedCodeMin>=guardedCodeMax || !size)return false;
+    const uint64_t lo=canonical<0x08000000u ? (canonical&0x01FFFFFFu) : canonical;
+    const uint64_t hi=lo+uint64_t(size);
+    return (lo<0x02000000u && hi>0x02000000u) || (hi>guardedCodeMin && lo<guardedCodeMax);
+}
+inline void NoteCodeWrite(uint32_t canonical,size_t size) {
+    const uint8_t* const policy=codePolicy;
+    if(!policy || !size || canonical+uint64_t(size)>(uint64_t{1}<<30))return;
+    if(TouchesGuardedCode(canonical,size)) {PoyoCodeWritten(canonical,size);return;}
+    for(uint32_t page=canonical>>12;page<=uint32_t((uint64_t(canonical)+size-1)>>12);++page)
+        if(policy[page]&2u) {PoyoCodeWritten(canonical,size);return;}
+}
+inline void RestoreBytes(uint8_t* guest,const uint8_t* bytes,uint32_t canonical,size_t size) {
+    const uint8_t* const policy=codePolicy;
+    if(policy && size && canonical+uint64_t(size)<=(uint64_t{1}<<30)) {
+        bool anyCode=TouchesGuardedCode(canonical,size);
+        if(!anyCode) {
+            for(uint32_t page=canonical>>12;page<=uint32_t((uint64_t(canonical)+size-1)>>12);++page)
+                if(policy[page]&2u) {anyCode=true;break;}
+        }
+        if(anyCode) {
+            if(std::memcmp(guest,bytes,size)==0)return;
+            std::memcpy(guest,bytes,size);
+            PoyoCodeRestored(canonical,size);
+            return;
+        }
+    }
+    std::memcpy(guest,bytes,size);
+}
+#endif
 inline void Mark(uint32_t address,size_t size) {
+#if MKW_POYO
+    NoteCodeWrite(address&0x3FFFFFFFu,size);
+#endif
 #if MKW_LEAN_MEMORY && !MKW_LEAN_DIRTY_MARKS
     (void)address;(void)size;
 #elif MKW_LEAN_MEMORY

@@ -33,6 +33,7 @@
 #include "abi_bridge.h"
 #include "axfx_async.h"
 #include "brawl_dirty_memory.h"
+#include "guest_thread_guard.h"
 #include "insn_count.h"
 #include "memory.h"
 #include "ppc_runtime.h"
@@ -53,6 +54,10 @@
 #include <system_error>
 #include <thread>
 #include <vector>
+
+#if MKW_POYO
+#include "poyo_bridge.h"
+#endif
 
 #if defined(__AVX2__)
 #include <immintrin.h>  // the vector loops' masked loads and stores
@@ -2396,7 +2401,11 @@ namespace Async {
 Mode GetMode() {
     static const Mode mode = [] {
         const Config& config = GetConfig();
+#if MKW_POYO
+        Mode m = PoyoBridge::AxfxAsyncEnabled() ? Mode::kOn : Mode::kOff;  // poyo_bridge.cpp wires all 13 AxfxJoin_* hooks
+#else
         Mode m = func_801D7AE4_eabi != nullptr ? Mode::kOn : Mode::kOff;  // vanilla's EABI translation: on; P+: off
+#endif
         const char* v = std::getenv("AXFX_ASYNC");
         if (v != nullptr && *v != '\0')
             m = std::strcmp(v, "0") == 0 ? Mode::kOff : (std::strcmp(v, "check") == 0 ? Mode::kCheck : Mode::kOn);
@@ -2439,8 +2448,10 @@ struct State {
     uint32_t heldCount = 0;
     bool started = false;
     bool inlineJobs = false;  // the worker failed to start: each job runs when handed over
+    bool building = false;    // between Acquire and Push (a second Acquire here would hand out the same slot)
+    bool reportedReentry = false;
     std::chrono::microseconds spin{30};
-    uint64_t jobs[2] = {}, joins = 0, waited = 0, waitNs = 0, conflicts = 0, wakes = 0;
+    uint64_t jobs[2] = {}, joins = 0, waited = 0, waitNs = 0, conflicts = 0, wakes = 0, stalls = 0;
     uint64_t filled = 0, overwritten = 0, checkWriters = 0, checkInputs = 0, checkResults = 0, checkResultMismatches = 0;
     uint64_t inPlace[2] = {};  // calls that ran their samples loop in place (not eligible for a job)
     // Shared with the worker.
@@ -2450,7 +2461,12 @@ struct State {
     std::atomic<bool> notified{false};  // the game thread has woken the parked worker (it clears this once awake)
     alignas(64) std::mutex mutex;  // parking only
     std::condition_variable cv;
+    // Checks the "game thread only" claim of the fields above (reports a second host thread once; no locking).
+    GuestThreadGuard guard{"axfx async"};
 };
+
+// The caller is the one host thread allowed to hand over and join jobs (GuestThreadGuard reports any other once).
+inline void CheckThread(State& g) { std::lock_guard<GuestThreadGuard> lock(g.guard); }
 // Never destroyed: the detached worker waits on it until the process ends.
 State& G() {
     static State* state = new State;
@@ -2460,9 +2476,10 @@ State& G() {
 void LogAsync(const State& g) {
     RT_LOGF(RT_TAG_AUDIO,
             "axfx async: jobs reverb=%" PRIu64 " delay=%" PRIu64 ", joins=%" PRIu64 " (waited %" PRIu64 ", %.1f us in all)"
-            ", conflicts=%" PRIu64 ", worker wakes=%" PRIu64 ", dead words filled=%" PRIu64 " overwritten=%" PRIu64 "\n",
+            ", conflicts=%" PRIu64 ", worker wakes=%" PRIu64 ", stalled joins=%" PRIu64 ", dead words filled=%" PRIu64
+            " overwritten=%" PRIu64 "\n",
             g.jobs[0], g.jobs[1], g.joins, g.waited, static_cast<double>(g.waitNs) / 1000.0, g.conflicts, g.wakes,
-            g.filled, g.overwritten);
+            g.stalls, g.filled, g.overwritten);
     RT_LOGF(RT_TAG_AUDIO, "axfx async: samples loops in place (not eligible): reverb=%" PRIu64 " delay=%" PRIu64 "\n",
             g.inPlace[0], g.inPlace[1]);
     if (GetMode() == Mode::kCheck)
@@ -2642,19 +2659,29 @@ void Apply(State& g, const Job& job) {
 
 Job& Acquire() {
     State& g = G();
+    CheckThread(g);
     if (!g.started) Start(g);
+    if (g.building && !g.reportedReentry) {
+        g.reportedReentry = true;
+        RT_LOGF(RT_TAG_AUDIO, "axfx async: a job was acquired while another was still being built (re-entrant AXFX "
+                              "call); both get slot %" PRIu64 "\n", g.head % kSlots);
+    }
     if (g.head - g.joined >= kSlots) Join();
+    g.building = true;
     return g.slots[g.head % kSlots];
 }
 
 void Hold(const Segment* segments, uint32_t count) {
     State& g = G();
+    CheckThread(g);
     if (g.heldCount + count > kMaxHeld) Join();
     for (uint32_t k = 0; k < count; ++k) g.held[g.heldCount++] = segments[k];
 }
 
 void Push(Job& job) {
     State& g = G();
+    CheckThread(g);
+    g.building = false;
     ++g.jobs[job.kind == Kind::kReverb ? 0 : 1];
     const uint64_t n = g.jobs[0] + g.jobs[1];
     if (GetMode() == Mode::kCheck) {
@@ -2702,9 +2729,35 @@ bool Conflicts(const Segment* segments, uint32_t count) {
     return false;
 }
 
+// Join has waited far longer than any job takes (the jobs get the rest of a 3 ms AX frame). Only two states can leave
+// the worker idle with a job outstanding, and the handshake rules both out, so neither should ever be seen here: a
+// published count behind head, and a parked worker that missed its wake. This logs which one it is and repairs it the
+// one way that cannot run a job twice: publish head (the worker runs only the jobs below published) and wake the
+// worker again (a wake it does not need costs one spurious cv round). A worker that is merely slow (descheduled, or
+// inside a job) is left alone, so the join keeps waiting for it. Without this, any stall froze the game for good.
+void Unstick(State& g, std::chrono::nanoseconds waited) {
+    const uint64_t published = g.published.load(std::memory_order_seq_cst);
+    const uint64_t done = g.done.load(std::memory_order_acquire);
+    const bool parked = g.parked.load(std::memory_order_seq_cst);
+    const bool notified = g.notified.load(std::memory_order_seq_cst);
+    ++g.stalls;
+    if (g.stalls <= 8 || g.stalls % 256 == 0)
+        RT_LOGF(RT_TAG_AUDIO,
+                "axfx async: join waited %.1f ms: head=%" PRIu64 " joined=%" PRIu64 " published=%" PRIu64
+                " done=%" PRIu64 " parked=%d notified=%d wakes=%" PRIu64 " (stall %" PRIu64 ")%s\n",
+                static_cast<double>(waited.count()) / 1e6, g.head, g.joined, published, done, parked ? 1 : 0,
+                notified ? 1 : 0, g.wakes, g.stalls,
+                published < g.head ? ", publishing head" : (parked ? ", waking the worker" : ""));
+    if (published < g.head) g.published.store(g.head, std::memory_order_seq_cst);
+    std::lock_guard<std::mutex> lock(g.mutex);
+    g.cv.notify_one();
+    ++g.wakes;
+}
+
 void Join() {
     State& g = G();
-    if (g.joined == g.head) return;
+    if (g.joined == g.head) return;  // nothing pending: no shared state touched (cheap, any caller)
+    CheckThread(g);
     static const int site = InsnCount::On() ? InsnCount::Site("axfx.join") : -1;
     const uint64_t t = InsnCount::On() ? InsnCount::Read() : 0;
     ++g.joins;
@@ -2714,10 +2767,19 @@ void Join() {
     } else if (g.done.load(std::memory_order_acquire) < g.head) {
         // Rare: the jobs have the rest of the AX frame (3 ms) before the next AI block's join.
         ++g.waited;
+        constexpr auto kStall = std::chrono::milliseconds(20);
         const auto t0 = std::chrono::steady_clock::now();
+        auto check = t0 + kStall;
         for (uint32_t i = 1; g.done.load(std::memory_order_acquire) < g.head; ++i) {
             CpuRelax();
-            if (i % 4096 == 0) std::this_thread::yield();
+            if (i % 4096 == 0) {
+                std::this_thread::yield();
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= check) [[unlikely]] {
+                    Unstick(g, now - t0);
+                    check = now + kStall;
+                }
+            }
         }
         g.waitNs += static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -3074,10 +3136,6 @@ void AXFXDelayCallback_Native(CpuContext* ctx) {
 REGISTER_NATIVE_FUNCTION_AS(0x80202A58, AXFXReverbHiExpCallback_Native, "AXFXReverbHiExpCallback_Native");
 REGISTER_NATIVE_FUNCTION_AS(0x80203A10, AXFXDelayCallback_Native, "AXFXDelayCallback_Native");
 
-namespace AxfxAsync {
-void Join() { Async::Join(); }
-}  // namespace AxfxAsync
-
 namespace {
 // An effect function is about to run: no job may be pending (AXFX_ASYNC), and every reverb proof cached so far is for
 // a configuration it may change (AXFX_PROOF).
@@ -3086,6 +3144,11 @@ void EffectsChanged() {
     ++Reverb::g_configGeneration;
 }
 }  // namespace
+
+namespace AxfxAsync {
+void Join() { Async::Join(); }
+void EffectsChanged() { ::EffectsChanged(); }
+}  // namespace AxfxAsync
 
 // ---- AXFX_ASYNC's joins in the effects' owners ----
 // Every function outside the callbacks that reaches an effect's struct, its lines or the aux buffers (the inventory in

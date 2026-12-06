@@ -1,0 +1,8 @@
+add_executable(poyo_dump poyo_dump.cpp)
+poyo_defaults(poyo_dump)
+if(POYO_HOST_X64)
+  target_link_libraries(poyo_dump PRIVATE poyo_backend_x64)
+else()
+  target_link_libraries(poyo_dump PRIVATE poyo_backend_a64)
+endif()
+target_link_libraries(poyo_dump PRIVATE poyo_frontend poyo_ir poyo_mem)
