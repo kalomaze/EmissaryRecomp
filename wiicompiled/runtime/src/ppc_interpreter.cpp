@@ -1640,6 +1640,8 @@ struct BlockCache {
         BrawlDirtyMemory::restoredMarks = &RestoredMarks;
         BrawlDirtyMemory::restoringMarks = &RestoringMarks;
         BrawlDirtyMemory::restoredWritten = &RestoreWritten;
+        BrawlDirtyMemory::interpLines = InterpLines();
+        BrawlDirtyMemory::recheckUntrackedMark = &RecheckUntrackedMark;
         t_own = this;
         BrawlDirtyMemory::guardedWritten = &GuardedWritten;
     }
@@ -1653,9 +1655,16 @@ struct BlockCache {
     }
     BlockCache(const BlockCache&) = delete;
     BlockCache& operator=(const BlockCache&) = delete;
+    static std::atomic<uint64_t>* InterpLines() {
+        static std::atomic<uint64_t> lines[BrawlDirtyMemory::kLeanDirtyBlocks / 64]{};
+        return lines;
+    }
     void Own(Block* b, uint32_t mark) {  // with CachesMutex held
         std::vector<Block*>& v = owners[mark];
-        if (v.empty()) newMarks.push_back(mark);
+        if (v.empty()) {
+            newMarks.push_back(mark);
+            InterpLines()[mark >> 6].fetch_or(uint64_t{1} << (mark & 63u), std::memory_order_seq_cst);
+        }
         v.push_back(b);
     }
     // The calling thread's cache (made by its ThreadState, on that thread).
@@ -1877,6 +1886,12 @@ struct BlockCache {
     }
     // The mark is about to be cleared: a block under it that matched guest memory in this epoch still does if its
     // words under the mark do; any other compares all its code before it runs again (with CachesMutex held).
+    static void RecheckUntrackedMark(uint32_t mark) {
+        if ((InterpLines()[mark >> 6].load(std::memory_order_relaxed) & (uint64_t{1} << (mark & 63u))) == 0) return;
+        const uint32_t epoch = BrawlDirtyMemory::markEpoch.load(std::memory_order_acquire);
+        std::lock_guard<std::mutex> lock(CachesMutex());
+        for (BlockCache* c : Caches()) c->Recheck(mark, nullptr, epoch);
+    }
     void Recheck(uint32_t mark, const Block* except, uint32_t epoch) {
         const auto it = owners.find(mark);
         if (it == owners.end()) return;
@@ -2120,6 +2135,7 @@ struct BlockCache {
             for (uint32_t m = b.segment[s].firstMark; m <= b.segment[s].lastMark; ++m) {
                 if (!marks[m].load(std::memory_order_relaxed)) continue;
                 if (!tracked) {
+                    if (BrawlDirtyMemory::planUntrackedMarkClearing) BrawlDirtyMemory::planUntrackedMarkClearing(m);
                     marks[m].store(0, std::memory_order_relaxed);
                     std::atomic_thread_fence(std::memory_order_seq_cst);
                     ++claims;
