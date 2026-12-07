@@ -519,8 +519,7 @@ void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
 
         if (callback != 0) {
             // Pointer lookup avoids copying the registry record per audio block.
-            const auto* info = TranslatedFunctionRegistry::FindByAddressPtr(callback);
-            if (!info || !info->rawCpuInvoker) {
+            if (!IsGuestFunction(callback)) {
                 std::lock_guard<GuestThreadGuard> lock(g_ai.guard);
                 if (!g_ai.loggedMissingCallback) {
                     g_ai.loggedMissingCallback = true;
@@ -683,8 +682,7 @@ void AudioTickDeterministic(CpuContext* ctx)
         }
 
         if (callback != 0) {
-            const auto* info = TranslatedFunctionRegistry::FindByAddressPtr(callback);
-            if (info && info->rawCpuInvoker) {
+            if (IsGuestFunction(callback)) {
                 Memory::TryWrite32(kAICallbackBusyAddr, 1);
                 InvokeIndirectCpu(callback, cpu);
                 Memory::TryWrite32(kAICallbackBusyAddr, 0);

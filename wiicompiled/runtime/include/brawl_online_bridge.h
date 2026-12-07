@@ -157,6 +157,10 @@ void CoreNoteGameThread();
 void CoreGameThreadStack(char* out, size_t size);
 // The guest CPU of this thread (pc, lr, ctr, GPRs) to stderr: for crash reports.
 void DumpGuestCpu();
+// Lock-free / signal-safe JIT code & guest-memory address formatters (no-op / false when not running on Poyo).
+bool FormatJitHostCode(uintptr_t hostPc, char* buf, size_t size) noexcept;
+bool FormatJitHostMemory(uintptr_t hostAddr, char* buf, size_t size) noexcept;
+void WriteJitCrashSummary(uintptr_t hostPc, uintptr_t hostSp, uintptr_t hostRbx, uintptr_t faultAddr) noexcept;
 bool CoreHarnessActive();
 void CoreHarnessPads(Pad* pads);
 // The harness's pads now without counting a poll (a look between the game's reads).

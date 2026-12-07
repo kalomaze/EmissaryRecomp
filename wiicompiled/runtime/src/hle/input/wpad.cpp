@@ -30,7 +30,7 @@ void InvokeWpadCallback(uint32_t callback, uint32_t chan, int32_t result)
     if (callback == 0) {
         return;
     }
-    if (!TranslatedFunctionRegistry::FindByAddressPtr(callback)) {
+    if (!IsGuestFunction(callback)) {
         return;
     }
     auto& cpu = GetPersistentCpuContext();
@@ -208,7 +208,7 @@ extern "C" int32_t WPADStopSimpleSync_HLE()
     if (g_state.simpleSyncActive) {
         g_state.simpleSyncActive = false;
         const uint32_t callback = g_state.syncDeviceCallback;
-        if (callback != 0 && TranslatedFunctionRegistry::FindByAddressPtr(callback)) {
+        if (callback != 0 && IsGuestFunction(callback)) {
             NandQueueIosCallback(callback, 1, 0); // callback(WUD_SYNC_DONE, devicesSynced=0)
         }
     }

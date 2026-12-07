@@ -111,6 +111,13 @@ def main():
         args.native_arg.append('-DMKW_LEAN_MEMORY=OFF')
     elif picked.get('LEAN') and 'FLAT' not in picked:
         args.native_arg.append('-DMKW_FLAT_MEMORY=OFF')
+    # MKW_POYO=1 in the environment, or -DMKW_POYO=ON: guest code runs on Poyo (wiicompiled/runtime/src/poyo),
+    # so nothing is translated (no .NET, no decompilation checkout, no generated sources).
+    if os.environ.get('MKW_POYO') == '1' and not any(a.startswith('-DMKW_POYO') for a in args.native_arg):
+        args.native_arg.append('-DMKW_POYO=ON')
+    args.poyo = any(re.fullmatch(r'-DMKW_POYO(?::BOOL)?=(ON|1|TRUE|YES)', a, re.I) for a in args.native_arg)
+    if args.poyo and not any(a.startswith('-DPOYO_DIR=') for a in args.native_arg):
+        args.native_arg.append(f'-DPOYO_DIR={(ROOT / "poyo").as_posix()}')
     if args.jobs < 1:
         parser.error('--jobs must be positive')
     if args.release_version and not re.fullmatch(r'v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?', args.release_version):
@@ -195,7 +202,7 @@ def build_game(args, game, build):
     rid = f'{"win" if os.name == "nt" else "osx" if sys.platform == "darwin" else "linux"}-{arch}'
     dotnet_dir = build / 'dotnet'
     sdk_stamp = dotnet_dir / '.sdk-ready'
-    if not sdk_stamp.exists():
+    if not sdk_stamp.exists() and not (args.poyo and not args.extract):
         name = f'dotnet-sdk-{SDK}-{rid}.{"zip" if os.name == "nt" else "tar.gz"}'
         archive = downloads / name
         download(f'https://builds.dotnet.microsoft.com/dotnet/Sdk/{SDK}/{name}', archive, SDK_HASHES[rid], 'sha512')
@@ -207,7 +214,7 @@ def build_game(args, game, build):
         if dotnet_dir.exists():
             shutil.rmtree(dotnet_dir)
         staging.rename(dotnet_dir)
-    dotnet = shutil.which('dotnet', path=dotnet_dir)  # dotnet.exe on Windows
+    dotnet = shutil.which('dotnet', path=dotnet_dir) if dotnet_dir.exists() else None  # dotnet.exe on Windows
     os.environ.update(DOTNET_ROOT=str(dotnet_dir), DOTNET_CLI_HOME=str(build / 'dotnet-home'),
                       NUGET_PACKAGES=str(build / 'nuget'), DOTNET_CLI_TELEMETRY_OPTOUT='1',
                       DOTNET_SKIP_FIRST_TIME_EXPERIENCE='1', DOTNET_NOLOGO='1')
@@ -238,6 +245,12 @@ def build_game(args, game, build):
     source_stamp.write_text(json.dumps(current, sort_keys=True))
     fingerprint = translation_fingerprint(current)
     wc = work / 'wiicompiled'
+    if args.poyo and not args.extract:
+        play = args.disc if args.disc else game
+        if not args.disc and not (game / 'sys/main.dol').is_file():
+            raise RuntimeError(f'No extracted disc in {game}: run extract.cmake first, or pass -DGAME=<folder>')
+        configure_and_build_native(args, play, build, wc)
+        return
     tools = (['tools/disc-extract/DiscExtract'] if args.extract or args.disc else []) + \
         ([] if args.extract else ['wiicompiled/translator/src/Translator.Cli/Translator.Cli'])
     for tool in tools:
@@ -302,6 +315,10 @@ def build_game(args, game, build):
             '--native-source-dir', 'runtime/src', '--out', 'generated/build_shards', '--base-shards', '600',
             *(['--code-variants', 'generated/code_variants'] if variants else []), cwd=wc)
         translated_stamp.write_text(translation_key)
+    configure_and_build_native(args, play, build, wc)
+
+
+def configure_and_build_native(args, play, build, wc):
     compilers = f'{shutil.which("clang")}\n{shutil.which("clang++")}'
     compilers_stamp = build / 'native-compilers.txt'
     if compilers_stamp.exists() and compilers_stamp.read_text() != compilers:

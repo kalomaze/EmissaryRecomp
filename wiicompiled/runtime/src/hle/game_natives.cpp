@@ -140,6 +140,13 @@ const char* const kFnNames[kNumFn] = {"qsfrommatrix", "qssetmul",    "qstomatrix
 inline bool EabiTranslation() {
     return func_80283524_eabi != nullptr && func_80285A6C_eabi != nullptr && func_80282CD4_eabi != nullptr;
 }
+inline bool MathNativesAllowed() {
+#if MKW_POYO
+    return true;
+#else
+    return EabiTranslation();
+#endif
+}
 
 // Natives that run their originals unless GAME_NATIVES_ON names them (none now). syncmodel and qsmulinvmul were off
 // after a verify run reported mismatches on 13.7 of 21.1 and 20.4 of 20.4 calls/frame: the
@@ -167,6 +174,12 @@ const Settings& Config() {
     static const Settings settings;
     return settings;
 }
+#if MKW_POYO
+// On Poyo, callers never inspect dead stack frames below r1: skip dead-stack writes and their dirty marks.
+inline bool SkipDeadStack() { return Config().mode == kNative; }
+#else
+inline bool SkipDeadStack() { return false; }
+#endif
 // gftask's native mode, decided once at startup (a plain load per call; see GfTaskProcess).
 const bool g_gfTaskFast = Config().mode == kNative && !Config().off[kGfTaskProcess] && EabiTranslation();
 // gftask's per-type target cache (GFTASK_CACHE=0: the inline-cache site alone, as first shipped).
@@ -738,7 +751,7 @@ template <typename Writes, typename Fixup, typename Native>
 //     s1-0x110, saved f18-f31 as zeros at [s1-0xE0, s1)) overlaid by the final isApproximatelyEqual's (back chain s1
 //     at s1-0x70; rows at s1-0x20, s1-0x40, s1-0x60 as far as it got)
 // ---------------------------------------------------------------------------------------------------------------
-constexpr uint32_t kQsWindowBelow = 0x480u;  // R0 - 15 - 0xF0 - 0x270 - 0x120 rounded up
+constexpr uint32_t kQsWindowBelow = 0x490u;  // R0 - 15 - 0xF0 - 0x270 - 0x120 = R0 - 0x48F, rounded up to 0x490
 constexpr uint32_t kSdata2A = 0x5638u;       // r2 - 0x5638: 10 words (eps 2^-23, 0.5, 0, 3, -1, 1, 0.001, 0, 0, 1)
 constexpr uint32_t kSdata2B = 0x55E8u;       // r2 - 0x55E8: 6 words (0.5, 1, 0, 3, 1, 0)
 constexpr uint32_t kSdata2C = 0x55A0u;       // r2 - 0x55A0: 2 words (0, 1)
@@ -1016,6 +1029,16 @@ bool Decompose(Ops& o, QsResult& r, const float* m) {
 // The original's stores, final values only (see the frames above), and its registers.
 void WriteQs(CpuContext* ctx, const QsResult& r, uint32_t out, uint32_t R0, uint32_t s0, uint32_t s1) {
     const Image im{Window(), BrawlDirtyMemory::leanBlocks};
+    if (SkipDeadStack()) {
+        const float outScale[4] = {r.s[0], r.s[5], r.s[10], 0.0f};
+        im.WFs(out, r.t + 12, 4);
+        im.WFs(out + 0x10u, r.qn, 4);
+        im.WFs(out + 0x20u, outScale, 4);
+        ctx->gpr[3] = r.final.equal ? 0x01000000u : 0u;
+        ctx->crv[0] = PpcCrvEncode(r.det0 & 0xFu);
+        ctx->xer |= 0x20000000u;
+        return;
+    }
     const uint32_t D = s0 + 0x10u;
     // QsFromMatrix's frame and the caller's LR slot.
     im.W32(s0, R0);
@@ -1089,7 +1112,7 @@ void WriteQs(CpuContext* ctx, const QsResult& r, uint32_t out, uint32_t R0, uint
 
 bool QsFromMatrixNative(CpuContext* ctx) {
     // NI on (Brawl's OSInit sets it): the host flushes, and flags, every tiny result; round to nearest.
-    if (!EabiTranslation() || ctx->gqr[0] != 0 || !LeanReady() || !MkwHostNiActiveInline() || (ctx->fpscr & 3u) != 0)
+    if (!MathNativesAllowed() || ctx->gqr[0] != 0 || !LeanReady() || !MkwHostNiActiveInline() || (ctx->fpscr & 3u) != 0)
         return false;
     const uint32_t out = ctx->gpr[3], mtx = ctx->gpr[4], R0 = ctx->gpr[1], r2 = ctx->gpr[2];
     const uint32_t s0 = (R0 & ~15u) - 0xF0u, s1 = s0 - 0x270u;
@@ -1178,7 +1201,7 @@ void WriteSetMulFrame(const Image& im, uint32_t R, const SetMulValues& v) {
 }
 
 bool QsSetMulNative(CpuContext* ctx) {
-    if (!EabiTranslation() || ctx->gqr[0] != 0 || !LeanReady() || !MkwHostNiActiveInline() || (ctx->fpscr & 3u) != 0)
+    if (!MathNativesAllowed() || ctx->gqr[0] != 0 || !LeanReady() || !MkwHostNiActiveInline() || (ctx->fpscr & 3u) != 0)
         return false;
     const uint32_t out = ctx->gpr[3], pa = ctx->gpr[4], pb = ctx->gpr[5], R = ctx->gpr[1];
     const uint32_t low = R - kSetMulWindowBelow;
@@ -1200,7 +1223,7 @@ bool QsSetMulNative(CpuContext* ctx) {
         return false;
     }
     const Image im{Window(), BrawlDirtyMemory::leanBlocks};
-    WriteSetMulFrame(im, R, w.v);
+    if (!SkipDeadStack()) WriteSetMulFrame(im, R, w.v);
     im.WFs(out, w.v.out, 12);
     ctx->fpr[1].d = static_cast<double>(w.a[11]);
     ctx->fpr[2].d = static_cast<double>(w.v.out[10]);
@@ -1356,7 +1379,7 @@ void WriteSetInverseFrame(const Image& im, uint32_t R, const SetInverseValues& v
 }
 
 bool QsSetInverseNative(CpuContext* ctx) {
-    if (!EabiTranslation() || ctx->gqr[0] != 0 || !LeanReady() || !MkwHostNiActiveInline() || (ctx->fpscr & 3u) != 0)
+    if (!MathNativesAllowed() || ctx->gqr[0] != 0 || !LeanReady() || !MkwHostNiActiveInline() || (ctx->fpscr & 3u) != 0)
         return false;
     const uint32_t out = ctx->gpr[3], pin = ctx->gpr[4], R = ctx->gpr[1];
     const uint32_t low = R - kInvWindowBelow;
@@ -1377,7 +1400,7 @@ bool QsSetInverseNative(CpuContext* ctx) {
         return false;
     }
     const Image im{Window(), BrawlDirtyMemory::leanBlocks};
-    WriteSetInverseFrame(im, R, w.v);
+    if (!SkipDeadStack()) WriteSetInverseFrame(im, R, w.v);
     im.WFs(out, w.v.out, 12);
     ctx->fpr[1].d = static_cast<double>(w.v.out[10]);
     ctx->fpr[2].d = static_cast<double>(w.v.out[9]);
@@ -1389,7 +1412,7 @@ bool QsSetInverseWrites(const CpuContext& ctx, Ranges& ranges) {
 }
 
 bool QsMulInverseMulNative(CpuContext* ctx) {
-    if (!EabiTranslation() || ctx->gqr[0] != 0 || !LeanReady() || !MkwHostNiActiveInline() || (ctx->fpscr & 3u) != 0)
+    if (!MathNativesAllowed() || ctx->gqr[0] != 0 || !LeanReady() || !MkwHostNiActiveInline() || (ctx->fpscr & 3u) != 0)
         return false;
     const uint32_t out = ctx->gpr[3], pa = ctx->gpr[4], pb = ctx->gpr[5], R = ctx->gpr[1];
     const uint32_t s2 = (R & ~15u) - 0x50u, low = R - kMimWindowBelow, windowSize = kMimWindowBelow + 8u;
@@ -1412,12 +1435,14 @@ bool QsMulInverseMulNative(CpuContext* ctx) {
         return false;
     }
     const Image im{Window(), BrawlDirtyMemory::leanBlocks};
-    im.W32(s2, R);
-    im.W32(R + 4u, ctx->lr);
-    im.W32(R - 8u, ctx->gpr[30]);
-    im.W32(R - 4u, ctx->gpr[31]);
-    im.WFs(s2 + 0x10u, w.inv.out, 12);
-    WriteSetMulFrame(im, s2, w.mul);
+    if (!SkipDeadStack()) {
+        im.W32(s2, R);
+        im.W32(R + 4u, ctx->lr);
+        im.W32(R - 8u, ctx->gpr[30]);
+        im.W32(R - 4u, ctx->gpr[31]);
+        im.WFs(s2 + 0x10u, w.inv.out, 12);
+        WriteSetMulFrame(im, s2, w.mul);
+    }
     im.WFs(out, w.mul.out, 12);
     ctx->gpr[3] = out;
     ctx->gpr[4] = s2 + 0x10u;
@@ -1445,11 +1470,11 @@ constexpr uint32_t kMtZero = 0x7BF8u;   // r2 - 0x7BF8: 0.0 (MtScale)
 constexpr uint32_t kMtSqrtK = 0x7C28u;  // r2 - 0x7C28: 0.0, 0.5, 3.0 (mtSqrtf)
 
 bool MtScaleNative(CpuContext* ctx) {
-    if (!EabiTranslation() || ctx->gqr[0] != 0 || !LeanReady() || !MkwHostNiActiveInline() || (ctx->fpscr & 3u) != 0)
+    if (!MathNativesAllowed() || ctx->gqr[0] != 0 || !LeanReady() || !MkwHostNiActiveInline() || (ctx->fpscr & 3u) != 0)
         return false;
     const uint32_t pm = ctx->gpr[3], out = ctx->gpr[4], R = ctx->gpr[1], r2 = ctx->gpr[2], s = R - 0x40u;
-    if (!PlainRange(s, 0x48u) || !PlainRange(out, 12u) || !OneView(pm, 0x2Cu) || Overlap(out, 12u, s, 0x48u) ||
-        Overlap(pm, 0x2Cu, s, 0x48u) || !OneView(r2 - kMtSqrtK, 12u) || !OneView(r2 - kMtZero, 4u))
+    if (!PlainRange(s, 0x48u) || !PlainRange(out, 12u) || !OneView(pm, 0x30u) || Overlap(out, 12u, s, 0x48u) ||
+        Overlap(pm, 0x30u, s, 0x48u) || !OneView(r2 - kMtSqrtK, 12u) || !OneView(r2 - kMtZero, 4u))
         return false;
     FpFlagsClear();
     static constexpr uint32_t kSqrtK[3] = {0u, 0x3F000000u, 0x40400000u};
@@ -1499,19 +1524,21 @@ bool MtScaleNative(CpuContext* ctx) {
     }
     uint8_t* const w = Window();
     const Image im{w, BrawlDirtyMemory::leanBlocks};
-    im.W32(s, R);
-    im.W32(R + 4u, ctx->lr);
-    uint8_t* const frame = w + Canonical(s);
-    for (uint32_t k = 0; k < 3; ++k) {  // f31 at 0x30/0x38, f30 at 0x20/0x28, f29 at 0x10/0x18
-        const PPC_FPR f = ctx->fpr[31 - k];
-        const uint32_t at = 0x30u - 0x10u * k;
-        im.W32(s + at, static_cast<uint32_t>(f.raw >> 32));
-        im.W32(s + at + 4u, static_cast<uint32_t>(f.raw));
-        PPC_PsqStSegmentInline<0u, 0u>(ctx, frame, at + 8u, s + at + 8u, PPC_PsFromScalarInline(f.d));
-        im.Mark(s + at + 8u);
+    if (!SkipDeadStack()) {
+        im.W32(s, R);
+        im.W32(R + 4u, ctx->lr);
+        uint8_t* const frame = w + Canonical(s);
+        for (uint32_t k = 0; k < 3; ++k) {  // f31 at 0x30/0x38, f30 at 0x20/0x28, f29 at 0x10/0x18
+            const PPC_FPR f = ctx->fpr[31 - k];
+            const uint32_t at = 0x30u - 0x10u * k;
+            im.W32(s + at, static_cast<uint32_t>(f.raw >> 32));
+            im.W32(s + at + 4u, static_cast<uint32_t>(f.raw));
+            PPC_PsqStSegmentInline<0u, 0u>(ctx, frame, at + 8u, s + at + 8u, PPC_PsFromScalarInline(f.d));
+            im.Mark(s + at + 8u);
+        }
+        im.W32(s + 0xCu, ctx->gpr[31]);
+        im.W32(s + 8u, ctx->gpr[30]);
     }
-    im.W32(s + 0xCu, ctx->gpr[31]);
-    im.W32(s + 8u, ctx->gpr[30]);
     im.WFs(out, v.root, 3);
     ctx->fpr[1].d = static_cast<double>(v.root[2]);
     for (int k = 2; k >= 0; --k)
@@ -1562,7 +1589,7 @@ bool SyncReadLayout(uint32_t pose, SyncLayout& l) {
 }
 
 bool SyncModelSpaceNative(CpuContext* ctx) {
-    if (!EabiTranslation() || ctx->gqr[0] != 0 || !LeanReady() || !MkwHostNiActiveInline() || (ctx->fpscr & 3u) != 0)
+    if (!MathNativesAllowed() || ctx->gqr[0] != 0 || !LeanReady() || !MkwHostNiActiveInline() || (ctx->fpscr & 3u) != 0)
         return false;
     const uint32_t pose = ctx->gpr[3], R = ctx->gpr[1], s = R - 0x20u;
     const uint32_t low = R - kSyncWindowBelow, windowSize = kSyncWindowBelow + 8u;
@@ -1574,6 +1601,7 @@ bool SyncModelSpaceNative(CpuContext* ctx) {
     const Image im{m, BrawlDirtyMemory::leanBlocks};
     const uint8_t inSync = m[Canonical(pose + 0x28u)];
     const auto frame = [&] {
+        if (SkipDeadStack()) return;
         im.W32(s, R);
         im.W32(R + 4u, ctx->lr);
         for (uint32_t k = 0; k < 5; ++k) im.W32(R - 20u + 4u * k, ctx->gpr[27 + k]);
@@ -1645,7 +1673,7 @@ bool SyncModelSpaceNative(CpuContext* ctx) {
         im.WFs(l.model + 0x30u * i, t_model[i], 12);
         im.W8(l.flags + i, static_cast<uint8_t>(flags[i] & ~2u));
     }
-    if (last.any) WriteSetMulFrame(im, s, last.v);
+    if (last.any && !SkipDeadStack()) WriteSetMulFrame(im, s, last.v);
     im.W8(pose + 0x28u, 1);
     ctx->gpr[3] = n != 0 ? l.flags : l.skel;
     ctx->gpr[4] = last.any ? last.aAddress : 0u;
@@ -1669,7 +1697,7 @@ bool SyncModelSpaceNative(CpuContext* ctx) {
 // NaN inputs run the original.
 // ---------------------------------------------------------------------------------------------------------------
 bool IeeeSqrtNative(CpuContext* ctx) {
-    if (!EabiTranslation() || !LeanReady() || (ctx->fpscr & 3u) != 0) return false;
+    if (!MathNativesAllowed() || !LeanReady() || (ctx->fpscr & 3u) != 0) return false;
     const uint64_t bits = ctx->fpr[1].raw;
     const uint32_t exponent = static_cast<uint32_t>(bits >> 52);  // sign included: positive only
     if (exponent - 1u >= 0x7FEu) return false;
@@ -1721,7 +1749,7 @@ bool HavokConstantsOk(uint32_t r2) {
 }
 
 bool QsToMatrixNative(CpuContext* ctx) {
-    if (!EabiTranslation() || ctx->gqr[0] != 0 || !LeanReady() || !MkwHostNiActiveInline() || (ctx->fpscr & 3u) != 0)
+    if (!MathNativesAllowed() || ctx->gqr[0] != 0 || !LeanReady() || !MkwHostNiActiveInline() || (ctx->fpscr & 3u) != 0)
         return false;
     const uint32_t pq = ctx->gpr[3], out = ctx->gpr[4], R0 = ctx->gpr[1];
     const uint32_t s = (R0 & ~15u) - 0x130u, low = R0 - kToMatWindowBelow, windowSize = kToMatWindowBelow + 8u;
@@ -1753,19 +1781,21 @@ bool QsToMatrixNative(CpuContext* ctx) {
         return false;
     }
     const Image im{Window(), BrawlDirtyMemory::leanBlocks};
-    im.W32(s, R0);
-    im.W32(R0 + 4u, ctx->lr);
-    im.ZeroSpan(R0 - kToMatSaves, kToMatSaves);
-    static constexpr float kZero8[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    im.WFs(s + 0x10u, kZero8, 8);
-    im.WFs(s + 0x30u, v.m, 12);
-    im.WFs(s + 0x60u, v.qs, 4);
-    im.WFs(s + 0x70u, v.m, 12);
-    im.WFs(s + 0xA0u, v.diag, 12);
-    im.WFs(s + 0xD0u, v.rot, 12);
-    im.W32(s - 0x120u, s);
-    im.WFs(s - 0x110u, v.rot, 12);
-    im.ZeroSpan(s - 0xE0u, 0xE0u);
+    if (!SkipDeadStack()) {
+        im.W32(s, R0);
+        im.W32(R0 + 4u, ctx->lr);
+        im.ZeroSpan(R0 - kToMatSaves, kToMatSaves);
+        static constexpr float kZero8[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        im.WFs(s + 0x10u, kZero8, 8);
+        im.WFs(s + 0x30u, v.m, 12);
+        im.WFs(s + 0x60u, v.qs, 4);
+        im.WFs(s + 0x70u, v.m, 12);
+        im.WFs(s + 0xA0u, v.diag, 12);
+        im.WFs(s + 0xD0u, v.rot, 12);
+        im.W32(s - 0x120u, s);
+        im.WFs(s - 0x110u, v.rot, 12);
+        im.ZeroSpan(s - 0xE0u, 0xE0u);
+    }
     const float matrix[16] = {v.m[0], v.m[1], v.m[2], 0.0f, v.m[4], v.m[5],  v.m[6],  0.0f,
                               v.m[8], v.m[9], v.m[10], 0.0f, v.qs[0], v.qs[1], v.qs[2], 1.0f};
     im.WFs(out, matrix, 16);
@@ -2364,6 +2394,40 @@ extern "C" void GameNat_QsFromMatrix(CpuContext* ctx) {
     gamenat::QsFromMatrixFixup(ctx->gpr[1]);
 #endif
 }
+
+#if MKW_POYO && MKW_LEAN_MEMORY
+namespace gamenat {
+template <Fn kFn, typename FnPtr>
+inline bool TryLeaf(CpuContext* ctx, FnPtr native) {
+    const Settings& s = Config();
+    return s.mode == kNative && !s.off[kFn] && native(ctx);
+}
+}  // namespace gamenat
+extern "C" bool GameNat_TryQsFromMatrix(CpuContext* ctx) {
+    return gamenat::TryLeaf<gamenat::kQsFromMatrix>(ctx, gamenat::QsFromMatrixNative);
+}
+extern "C" bool GameNat_TryQsSetMul(CpuContext* ctx) {
+    return gamenat::TryLeaf<gamenat::kQsSetMul>(ctx, gamenat::QsSetMulNative);
+}
+extern "C" bool GameNat_TryQsToMatrix(CpuContext* ctx) {
+    return gamenat::TryLeaf<gamenat::kQsToMatrix>(ctx, gamenat::QsToMatrixNative);
+}
+extern "C" bool GameNat_TrySyncModelSpace(CpuContext* ctx) {
+    return gamenat::TryLeaf<gamenat::kSyncModelSpace>(ctx, gamenat::SyncModelSpaceNative);
+}
+extern "C" bool GameNat_TryIeeeSqrt(CpuContext* ctx) {
+    return gamenat::TryLeaf<gamenat::kIeeeSqrt>(ctx, gamenat::IeeeSqrtNative);
+}
+extern "C" bool GameNat_TryQsSetInverse(CpuContext* ctx) {
+    return gamenat::TryLeaf<gamenat::kQsSetInverse>(ctx, gamenat::QsSetInverseNative);
+}
+extern "C" bool GameNat_TryQsMulInverseMul(CpuContext* ctx) {
+    return gamenat::TryLeaf<gamenat::kQsMulInverseMul>(ctx, gamenat::QsMulInverseMulNative);
+}
+extern "C" bool GameNat_TryMtScale(CpuContext* ctx) {
+    return gamenat::TryLeaf<gamenat::kMtScale>(ctx, gamenat::MtScaleNative);
+}
+#endif
 
 // The fps log's window line (vi.cpp NSMBW_LOG_FPS): per native, calls per frame and how they went.
 void GameNativesLogStats(double frames) {

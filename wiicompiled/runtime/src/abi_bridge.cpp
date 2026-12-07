@@ -377,6 +377,17 @@ void TranslatedFunctionRegistry::Finalize() {
     }
 }
 
+#if MKW_POYO
+std::vector<const TranslatedFunctionInfo*> TranslatedFunctionRegistry::PublishedWinners() {
+    std::vector<const TranslatedFunctionInfo*> out;
+    if (!RegistryFrozen().load(std::memory_order_acquire)) return out;
+    out.reserve(AddressIndex().size());
+    for (const auto& [address, index] : AddressIndex()) out.push_back(&Registry()[index]);
+    std::sort(out.begin(), out.end(), [](auto* a, auto* b) { return a->address < b->address; });
+    return out;
+}
+#endif
+
 const TranslatedFunctionInfo* TranslatedFunctionRegistry::FindByAddressPtrSlow(uint32_t address) {
     if (RegistryFrozen().load(std::memory_order_acquire)) {
         const auto it = AddressIndex().find(address);

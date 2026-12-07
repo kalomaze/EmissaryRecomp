@@ -57,6 +57,7 @@
 #include <memory>
 #include <mutex>
 #include <type_traits>
+#include <unordered_set>
 #include <vector>
 
 MKW_NATIVE_BODY(0x800018A8u, BrawlGecko_CodeHandler);
@@ -164,12 +165,32 @@ inline bool InRam(uint32_t address, uint32_t size) {
     MemoryInline::FlatWrite16(address, static_cast<uint16_t>(value));
     return true;
 }
+#if MKW_POYO
+thread_local std::vector<uint32_t> g_poyoBranchEntries;
+thread_local std::unordered_set<uint32_t> g_poyoGeckoSeen;
+#endif
+
 [[gnu::always_inline]] inline bool Store32(uint32_t address, uint32_t value) {
     Count(g_stats.stores);
     if (InRam(address, 4) && FlatRead32(address) == value) return false;
     Count(g_stats.changed);
     if (g_logChanges) LogChange<uint32_t>(address, value);
     MemoryInline::FlatWrite32(address, value);
+#if MKW_POYO
+    // Newly patched Gecko C2/C4/C6/04 branch in MEM1: queue both the branch target and (for unconditional b) the
+    // return continuation at address + 4 for background precompilation.
+    if ((address & 3u) == 0 && (address >> 28) == 0x8u && (address & 0x0FFFFFFFu) < kMem1Size &&
+        (value & 0xFC000002u) == 0x48000000u) {
+        const int32_t li = (static_cast<int32_t>(value << 6) >> 6) & ~3;
+        const uint32_t target = address + static_cast<uint32_t>(li);
+        if ((target >> 28) == 0x8u && (target & 0x0FFFFFFFu) < kMem1Size && target != address + 4u) {
+            if (FlatRead32(target) != 0 && g_poyoGeckoSeen.insert(target).second) g_poyoBranchEntries.push_back(target);
+            if ((value & 1u) == 0 && ((address + 4u) & 0x0FFFFFFFu) < kMem1Size &&
+                FlatRead32(address + 4u) != 0 && g_poyoGeckoSeen.insert(address + 4u).second)
+                g_poyoBranchEntries.push_back(address + 4u);
+        }
+    }
+#endif
     return true;
 }
 
@@ -1739,6 +1760,15 @@ MKW_NATIVE_BODY(0x800018A8u, BrawlGecko_CodeHandler) {
     }
     if (g_statsOn) g_logChanges = g_stats.passes.load(std::memory_order_relaxed) + 1 == g_logChangesPass;
     RunPass(ctx);
+#if MKW_POYO
+    if (!g_poyoBranchEntries.empty()) {
+        std::sort(g_poyoBranchEntries.begin(), g_poyoBranchEntries.end());
+        g_poyoBranchEntries.erase(std::unique(g_poyoBranchEntries.begin(), g_poyoBranchEntries.end()),
+                                  g_poyoBranchEntries.end());
+        PoyoBridge::PrecompileEntries(g_poyoBranchEntries.data(), g_poyoBranchEntries.size());
+        g_poyoBranchEntries.clear();
+    }
+#endif
     if (g_statsOn) {
         g_logChanges = false;
         g_stats.passes.fetch_add(1, std::memory_order_relaxed);

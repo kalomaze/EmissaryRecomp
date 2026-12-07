@@ -50,23 +50,21 @@ namespace MemoryInline {
 inline constexpr uint32_t kLeanMask = 0x3FFFFFFFu;
 inline constexpr uint64_t kLeanWindowSize = 1ull << 30;
 // The store policy's granularity: one byte per 4 KiB page, the granularity at which code pages are guarded
-// (RecompMod::kExecutableWriteGuardPageShift), so only a store near guarded code leaves the inline path.
+// (RecompMod::kExecutableWriteGuardPageShift) and Poyo's policy map is indexed.
 inline constexpr uint32_t kLeanPolicyShift = 12;
 // The window's backing granularity (memory.cpp, BackLeanWindow; the aliased view's views): 64 KiB.
 inline constexpr uint32_t kLeanChunkShift = 16;
 // The store policy (one byte per 4 KiB, rebuilt by RefreshFastPathTables) and rollback's dirty marks (one byte per
-// 64 bytes, brawl_dirty_memory.h) live inside the window, past every guest region (MEM2 ends at 0x15000000, the
-// locked cache is 16 KiB at 0x20000000). A store then needs one base register for its policy test, its mark and
-// itself; as separate globals each cost a reload per access (a guest store may alias any global). Their own
-// pages are policy-flagged, so a stray guest store there takes the checked path instead.
-// A policy byte is set where a store whose FIRST byte lies in the page must take the checked path: the page itself
-// needs it (outside the regions, MMIO, guarded code), or the next page holds guarded code and is not head-open (a store
-// of up to 8 bytes starting in this page may end there; LeanTryStore tests only its first byte; a head-open page,
-// RecompMod::g_headOpenPages, needs no checked path for its first 8 bytes). RefreshLeanStorePolicy. So a store may write
-// the first bytes of a flagged page inline: code that relies on every store to a page taking the checked path tests the
-// page before as well (detail::JitGuardedLine).
+// 64 bytes, brawl_dirty_memory.h) live at fixed offsets from the window base so a store needs one base register for
+// its policy test, its mark and itself. Under MKW_POYO, Poyo's GuestMemory owns the window and places its policy
+// and dirty maps past the window guard (poyo src/mem/layout.h kPolicyOffset / kDirtyOffset).
+#if MKW_POYO
+inline constexpr uint32_t kLeanDirtyOffset = 0x40050000u;   // past the window: Poyo's dirty map
+inline constexpr uint32_t kLeanPolicyOffset = 0x40010000u;  // past the window: Poyo's store policy
+#else
 inline constexpr uint32_t kLeanDirtyOffset = 0x3E000000u;   // kLeanWindowSize / 64 + 1 bytes
 inline constexpr uint32_t kLeanPolicyOffset = 0x3F800000u;  // kLeanWindowSize >> kLeanPolicyShift bytes (256 KiB)
+#endif
 // The window's host base, set once by Memory::Init (SetLeanBase) before any guest code runs and never changed after.
 // Every reader sees the object through a const declaration, so the compiler keeps it in a register across guest
 // stores (a guest store is a byte copy, which may alias any non-const global: as a plain global the base was loaded
@@ -90,7 +88,20 @@ template <typename T>
 MKW_MEMORY_FORCE_INLINE bool LeanTryStore(uint32_t address, T swapped) {
     uint8_t* const base = g_leanBase;
     const uint32_t canonical = address & kLeanMask;
+#if MKW_POYO
+    if constexpr (sizeof(T) > 1) {
+        const uint32_t last = canonical + static_cast<uint32_t>(sizeof(T)) - 1u;
+        if (last > kLeanMask ||
+            (base[kLeanPolicyOffset + (canonical >> kLeanPolicyShift)] |
+             base[kLeanPolicyOffset + (last >> kLeanPolicyShift)]) != 0) [[unlikely]] {
+            return false;
+        }
+    } else {
+        if (base[kLeanPolicyOffset + (canonical >> kLeanPolicyShift)] != 0) [[unlikely]] return false;
+    }
+#else
     if (base[kLeanPolicyOffset + (canonical >> kLeanPolicyShift)] != 0) [[unlikely]] return false;
+#endif
 #if MKW_LEAN_DIRTY_MARKS
     const uint16_t both = 0x0101;
     std::memcpy(base + kLeanDirtyOffset + (canonical >> 6), &both, sizeof(both));
@@ -98,6 +109,7 @@ MKW_MEMORY_FORCE_INLINE bool LeanTryStore(uint32_t address, T swapped) {
     std::memcpy(base + canonical, &swapped, sizeof(T));
     return true;
 }
+#if !MKW_POYO
 // Segment ranges (ResolveSegmentRange below): the range policy, one byte per 4 KiB page, set where the page or the next
 // one needs the checked path itself (outside the regions, MMIO, guarded code: RefreshLeanStorePolicy's `own`), and the
 // reserved, never backed guard after the window.
@@ -105,6 +117,7 @@ inline constexpr uint32_t kLeanRangePolicyOffset =
     kLeanPolicyOffset + static_cast<uint32_t>(kLeanWindowSize >> kLeanPolicyShift);  // same size as the store policy
 static_assert(kLeanRangePolicyOffset + (kLeanWindowSize >> kLeanPolicyShift) <= kLeanWindowSize - (1u << kLeanChunkShift),
               "both policy tables lie below the window's top 64 KiB, which is never backed (lean_window.h)");
+#endif
 // The longest segment range the translator lowers (GuestMemoryRangeLowering.MaxRangeLength, every access's bytes
 // included): a range starting in page p then ends in p or p + 1, which is what one range policy byte covers.
 inline constexpr uint32_t kLeanMaxSegmentRange = 4096;
@@ -789,7 +802,13 @@ MKW_MEMORY_FORCE_INLINE uint8_t* ResolveSegmentRange(uint32_t base, int32_t minO
 #if MKW_LEAN_MEMORY
     const uint32_t canonical = (base + static_cast<uint32_t>(minOffset)) & kLeanMask;
     if (needsWrite) {
+#if MKW_POYO  // no range policy: every 4 KiB page of the range
+        if (length == 0 || canonical + uint64_t{length} > kLeanWindowSize) return nullptr;
+        for (uint32_t page = canonical >> kLeanPolicyShift; page <= (canonical + length - 1) >> kLeanPolicyShift; ++page)
+            if (g_leanBase[kLeanPolicyOffset + page] != 0) [[unlikely]] return nullptr;
+#else
         if (g_leanBase[kLeanRangePolicyOffset + (canonical >> kLeanPolicyShift)] != 0) [[unlikely]] return nullptr;
+#endif
         LeanMarkSpan(canonical, length);
     }
     return g_leanBase + canonical;

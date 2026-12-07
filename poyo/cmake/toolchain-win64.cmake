@@ -1,0 +1,12 @@
+# x86-64 Windows with llvm-mingw (clang + lld); tests run under wine.
+set(CMAKE_SYSTEM_NAME Windows)
+set(CMAKE_SYSTEM_PROCESSOR x86_64)
+set(POYO_LLVM_MINGW "${CMAKE_CURRENT_LIST_DIR}/../../build/toolchains/llvm-mingw" CACHE PATH "llvm-mingw root")
+set(CMAKE_C_COMPILER ${POYO_LLVM_MINGW}/bin/x86_64-w64-mingw32-clang)
+set(CMAKE_CXX_COMPILER ${POYO_LLVM_MINGW}/bin/x86_64-w64-mingw32-clang++)
+set(CMAKE_ASM_COMPILER ${POYO_LLVM_MINGW}/bin/x86_64-w64-mingw32-clang)
+set(CMAKE_RC_COMPILER ${POYO_LLVM_MINGW}/bin/x86_64-w64-mingw32-windres)
+set(CMAKE_AR ${POYO_LLVM_MINGW}/bin/x86_64-w64-mingw32-ar CACHE FILEPATH "")
+set(CMAKE_RANLIB ${POYO_LLVM_MINGW}/bin/x86_64-w64-mingw32-ranlib CACHE FILEPATH "")
+set(CMAKE_CROSSCOMPILING_EMULATOR env;WINEDEBUG=-all;DISPLAY=;wine)
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)

@@ -39,6 +39,9 @@
 #include "memory.h"
 #include "ppc_runtime.h"
 #include "runtime_log.h"
+#if MKW_POYO
+#include "poyo_bridge.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -815,26 +818,43 @@ void BlendMatrix(CpuContext* ctx, const uint8_t* entries, uint32_t n, uint32_t z
     }
 }
 
-// The byte code's commands all within the model's matrices, and the whole byte code in one view of the window (the
-// native then has no reason to stop half way, and reads it at Canonical(address) + offset). One walk with plain
-// window reads (loads need no store policy), the span checked once at the end; the walk stops before it could read
-// past the window's end. (Was a PlainRange per command, store-policy loop included: ~0.5% of the game thread.)
-bool ValidSkinningByteCode(const uint8_t* m, uint32_t byteCode, uint32_t mtxCount) {
+// Validate and snapshot the skinning bytecode into an immutable host buffer (`out`) in one pass. Copying as we
+// validate prevents TOCTOU mutation by concurrent guest threads or callees, and rejecting overlap with any array or
+// stack window written by CalcSkinningNative preserves exact self-modifying guest semantics via fallback.
+bool CopyAndValidateSkinningByteCode(const uint8_t* m, uint32_t byteCode, uint32_t mtxCount,
+                                     std::vector<uint8_t>& out) {
     constexpr uint32_t kLongestCommand = 4u + 6u * 255u;
-    const uint32_t start = byteCode;
+    const uint32_t cStart = Canonical(byteCode);
+    out.clear();
+    uint32_t off = 0;
     for (uint32_t steps = 0; steps < 0x10000u; ++steps) {
-        if (Canonical(byteCode) > MemoryInline::kLeanWindowSize - kLongestCommand) return false;
-        const uint8_t* const p = m + Canonical(byteCode);
-        if (p[0] == 1) return OneView(start, byteCode + 4u - start);
-        if (p[0] == 3) {
+        if (off > MemoryInline::kLeanWindowSize - kLongestCommand ||
+            cStart > MemoryInline::kLeanWindowSize - kLongestCommand - off)
+            return false;
+        const uint8_t* const p = m + cStart + off;
+        const uint8_t cmd = p[0];
+        if (cmd == 1) {
+            const uint32_t len = off + 4u;
+            if (!OneView(byteCode, len)) return false;
+            out.insert(out.end(), p, p + 4);
+            return true;
+        }
+        if (cmd == 3) {
             const uint32_t n = p[3];
-            if ((uint32_t(p[1]) << 8) + p[2] >= mtxCount) return false;
+            const uint32_t cmdLen = 4u + 6u * n;
+            const size_t base = out.size();
+            out.insert(out.end(), p, p + cmdLen);
+            const uint8_t* const c = out.data() + base;
+            if ((uint32_t(c[1]) << 8) + c[2] >= mtxCount) return false;
             for (uint32_t i = 0; i < n; ++i)
-                if ((uint32_t(p[4 + 6 * i]) << 8) + p[5 + 6 * i] >= mtxCount) return false;
-            byteCode += 4u + 6u * n;
+                if ((uint32_t(c[4 + 6 * i]) << 8) + c[5 + 6 * i] >= mtxCount) return false;
+            off += cmdLen;
         } else {
-            if ((uint32_t(p[1]) << 8) + p[2] >= mtxCount) return false;
-            byteCode += 5u;
+            const size_t base = out.size();
+            out.insert(out.end(), p, p + 5);
+            const uint8_t* const c = out.data() + base;
+            if ((uint32_t(c[1]) << 8) + c[2] >= mtxCount) return false;
+            off += 5u;
         }
     }
     return false;
@@ -889,9 +909,21 @@ bool CalcSkinningNative(CpuContext* ctx) {
         byteCode = ctx->gpr[3];
     }
     // Declining from here repeats only the frame stores and the lookup above, byte for byte.
+    thread_local std::vector<uint8_t> bcCopy;
     std::optional<InsnCount::Scope> checkPhase;
     if (InsnCount::On()) checkPhase.emplace(kSkinSites[2], InsnCount::kNative);
-    const bool valid = byteCode == 0 || ValidSkinningByteCode(m, byteCode, mtxCount);
+    bool valid = true;
+    if (byteCode != 0) {
+        valid = CopyAndValidateSkinningByteCode(m, byteCode, mtxCount, bcCopy);
+        if (valid) {
+            const uint32_t bcLen = static_cast<uint32_t>(bcCopy.size());
+            if (Overlap(byteCode, bcLen, modelArray, 48u * mtxCount) ||
+                Overlap(byteCode, bcLen, attribArray, 4u * mtxCount) ||
+                Overlap(byteCode, bcLen, kSkinTemporary, 48u * mtxCount) ||
+                Overlap(byteCode, bcLen, r1 - 0x400u, 0x408u))
+                valid = false;
+        }
+    }
     checkPhase.reset();
     if (!valid) {
         ctx->gpr[1] = r1;
@@ -900,11 +932,12 @@ bool CalcSkinningNative(CpuContext* ctx) {
     }
     bool weighted = false;
     uint32_t lastWeight = 0;
-    while (byteCode != 0) {
-        const uint8_t* const p = m + Canonical(byteCode);
+    size_t bcPos = 0;
+    while (byteCode != 0 && bcPos < bcCopy.size()) {
+        const uint8_t* const p = bcCopy.data() + bcPos;
         const uint8_t c = p[0];
         if (c == 1) break;  // END
-        if (c == 3) {        // WEIGHT
+        if (c == 3) {       // WEIGHT
             const uint32_t target = (uint32_t(p[1]) << 8) + p[2];
             const uint32_t n = p[3];
             F4 rows[3];
@@ -915,27 +948,13 @@ bool CalcSkinningNative(CpuContext* ctx) {
             uint32_t attrib = kRootAttrib;
             uint8_t* const attribHost = m + Canonical(attribArray);
             uint8_t* const slot = attribHost + 4u * target;
-            // The original stores the running value to the target's slot after each entry (an entry naming the target
-            // reads it back); only the last store stays. Kept in a register and stored once, unless the slot overlaps
-            // this command's entries, which those stores would change before they are read.
-            if (slot + 4 <= p + 4 || slot >= p + 4 + 6u * n) {
-                for (uint32_t i = 0; i < n; ++i) {
-                    const uint8_t* const e = p + 4 + 6u * i;
-                    const uint32_t id = (uint32_t(e[0]) << 8) + e[1];
-                    attrib &= id == target ? attrib : Load32(attribHost + 4u * id);
-                    lastWeight = Load32(e + 2);
-                }
-                Store32(slot, attrib);
-            } else {
-                Store32(slot, attrib);
-                for (uint32_t i = 0; i < n; ++i) {
-                    const uint8_t* const e = p + 4 + 6u * i;
-                    const uint32_t id = (uint32_t(e[0]) << 8) + e[1];
-                    attrib &= Load32(attribHost + 4u * id);  // the target's own slot reads the running value
-                    Store32(slot, attrib);
-                    lastWeight = Load32(e + 2);
-                }
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint8_t* const e = p + 4 + 6u * i;
+                const uint32_t id = (uint32_t(e[0]) << 8) + e[1];
+                attrib &= id == target ? attrib : Load32(attribHost + 4u * id);
+                lastWeight = Load32(e + 2);
             }
+            Store32(slot, attrib);
             MarkPair(Canonical(attribArray + 4u * target));
             weighted = weighted || n != 0;
             const uint32_t dst = Canonical(modelArray + 48u * target);
@@ -944,7 +963,7 @@ bool CalcSkinningNative(CpuContext* ctx) {
             StoreRow(m + dst + 32, rows[2]);
             MarkPair(dst);
             MarkPair(dst + 40u);
-            byteCode += 4u + 6u * n;
+            bcPos += 4u + 6u * n;
         } else {  // EVPMTX
             InsnCount::Scope phase(kSkinSites[1], InsnCount::kNative);
             const uint32_t mtx = (uint32_t(p[1]) << 8) + p[2];
@@ -966,7 +985,7 @@ bool CalcSkinningNative(CpuContext* ctx) {
             ctx->gpr[5] = kSkinTemporary + 48u * mtx;
             ctx->lr = 0x801A56C8u;
             func_801EC1B8(ctx);
-            byteCode += 5u;
+            bcPos += 5u;
         }
     }
     // The weight words the original stored at 8(r1) for each lfs: the last one stays.
@@ -1081,6 +1100,10 @@ constexpr uint32_t kLcBase = 0xE0000000u;          // ut::LC::GetBase (MtxCacheM
 constexpr uint32_t kBbTemporary = 0x804A9A80u;     // previous ones at +10/12/14 KiB); GetBillboardMtxTemporary
 constexpr uint32_t kBbFuncTable = 0x8040AAB8u;     // bbFunc[] (lis r30, 0x8041; addi r30, r30, -0x5548)
 
+#if MKW_POYO
+int32_t GuardIndex(uint32_t address) { return static_cast<int32_t>(address); }
+inline bool CalleeUnpatched(int32_t guard) { return PoyoBridge::NativeCodeIntact(static_cast<uint32_t>(guard)); }
+#else
 int32_t GuardIndex(uint32_t address) {
     const uint32_t* const begin = g_mkwGuardedFunctionStarts;
     const uint32_t* const end = begin + g_mkwGuardedFunctionCount;
@@ -1089,6 +1112,7 @@ int32_t GuardIndex(uint32_t address) {
 }
 // A callee the native evaluates or copies itself: translated, and its code not patched.
 inline bool CalleeUnpatched(int32_t guard) { return guard >= 0 && g_mkwGuestCodePatched[guard] == 0; }
+#endif
 
 struct CalcViewCounters {
     std::atomic<uint64_t> full{0}, fullDeclined{0}, matrices{0}, uniform{0}, invXpose{0}, invTranspose{0},
@@ -1233,7 +1257,7 @@ bool CalcViewLCFull(CpuContext* ctx) {
     static const int32_t kGuardToMtx33 = GuardIndex(0x80162798u);
     static const int32_t kGuardCopy = GuardIndex(0x801EC184u);
     if (ctx->gqr[0] != 0 || !LeanReady() || !CalleeUnpatched(kGuardGetResNode) || !CalleeUnpatched(kGuardToMtx33) ||
-        !CalleeUnpatched(kGuardCopy) || !PlainRange(kLcBase, 0x4000u))
+        !CalleeUnpatched(kGuardCopy) || !PlainRange(kLcBase, 0x4000u) || !PlainRange(ctx->gpr[1] - 208u, 216u))
         return false;
     const uint32_t r1 = ctx->gpr[1], lr = ctx->lr, xer = ctx->xer;
     int64_t entryCrv[8];
@@ -1540,7 +1564,7 @@ bool Mtx44CopyNative(CpuContext* ctx) {
 bool CameraMtxNative(CpuContext* ctx) {
     static const int32_t kGuardCopy = GuardIndex(0x801EC184u);
     const uint32_t r1 = ctx->gpr[1], lr = ctx->lr, handle = ctx->gpr[3], out = ctx->gpr[4];
-    if (ctx->gqr[0] != 0 || !LeanReady() || !CalleeUnpatched(kGuardCopy)) return false;
+    if (ctx->gqr[0] != 0 || !LeanReady() || !CalleeUnpatched(kGuardCopy) || !PlainRange(r1 - 16u, 24u)) return false;
     const uint32_t sp = r1 - 16u;
     const bool eabi = EabiTranslation();  // kFnEabiDeadSaveBytes: the callers' EABI entry saved r31/r30 as 0
     MemoryInline::FlatWriteRam32(sp, r1);
@@ -1593,7 +1617,8 @@ bool CameraMtxNative(CpuContext* ctx) {
 bool EnvTexMtxNative(CpuContext* ctx) {
     static const int32_t kGuardIdentity = GuardIndex(0x801EC158u);
     const uint32_t r1 = ctx->gpr[1], r2 = ctx->gpr[2], out = ctx->gpr[4];
-    if (ctx->gqr[0] != 0 || !LeanReady() || !CalleeUnpatched(kGuardIdentity) || (out != 0 && !PlainRange(out, 48u)))
+    if (ctx->gqr[0] != 0 || !LeanReady() || !CalleeUnpatched(kGuardIdentity) || !PlainRange(r1 - 16u, 24u) ||
+        (out != 0 && !PlainRange(out, 48u)))
         return false;
     const uint32_t sp = r1 - 16u;
     MemoryInline::FlatWriteRam32(sp, r1);
@@ -1671,7 +1696,7 @@ bool LightSettingCopyNative(CpuContext* ctx) {
     static const int32_t kGuardBlocks = GuardIndex(0x8019DFACu);
     if (!LeanReady() || !CalleeUnpatched(kGuardBlocks)) return false;
     const uint32_t r1 = ctx->gpr[1], dst = ctx->gpr[3], src = ctx->gpr[4];
-    if (!OneView(dst, 16u) || !OneView(src, 16u)) return false;
+    if (!OneView(dst, 16u) || !OneView(src, 16u) || !PlainRange(r1 - 32u, 40u)) return false;
     const uint32_t numObj = GuestLoad16(src), numSet = GuestLoad16(src + 2u);
     const bool fits = !(GuestLoad16(dst) < numObj) && !(GuestLoad16(dst + 2u) < numSet);
     const uint32_t objD = GuestLoad32(dst + 4u), objS = GuestLoad32(src + 4u);
@@ -2336,11 +2361,11 @@ extern "C" void G3dCalc_LCStoreBlocks(CpuContext* ctx) {
     uint8_t* const lc = Memory::GetPointer(lcAddr, bytes);
     if (mem != nullptr && lc != nullptr) {
         if ((dmaL & 0x10u) != 0) {
+            std::memmove(lc, mem, bytes);
             BrawlDirtyMemory::Mark(lcAddr, bytes);
-            std::memcpy(lc, mem, bytes);
         } else {
+            std::memmove(mem, lc, bytes);
             BrawlDirtyMemory::Mark(memAddr, bytes);
-            std::memcpy(mem, lc, bytes);
             g3dcalc::QueueDmaNotify(memAddr, bytes);
         }
     }
@@ -2441,6 +2466,252 @@ extern "C" void G3dCalc_EnvTexMtx(CpuContext* ctx) {
     func_801A7FC8_body(ctx);
 #endif
 }
+
+#if MKW_POYO && MKW_LEAN_MEMORY
+namespace g3dcalc {
+template <Fn kFn, typename FnPtr>
+inline bool TryLeaf(CpuContext* ctx, FnPtr native) {
+    const Settings& s = Config();
+    return s.mode == kNative && !s.off[kFn] && native(ctx);
+}
+
+// Register-only dequantization/quantization (skips FVS32/48's dead-stack FrameStore16 + dirty marks).
+inline double DequantU16(const PsqLoader& loader, uint16_t raw) {
+    return static_cast<double>(
+        (loader.type == 5u ? static_cast<float>(raw) : static_cast<float>(static_cast<int16_t>(raw))) * loader.mul);
+}
+template <typename U, typename S, uint32_t UType>
+inline U QuantTo(const PsqFrameStorer& storer, double scalar) {
+    PPC_FPR fpr{};
+    fpr.d = PPC_PsFromScalarInline(scalar);
+    const float scaled = fpr.paired.ps0 * storer.mul;
+    return storer.type == UType ? PsqFrameStorer::Clamp<U>(scaled) : static_cast<U>(PsqFrameStorer::Clamp<S>(scaled));
+}
+inline bool ValidGqrType(uint32_t gqr, uint32_t a, uint32_t b, bool checkStore = true) {
+    const uint32_t l = (gqr >> 16) & 7u, s = gqr & 7u;
+    return (l == a || l == b) && (!checkStore || s == a || s == b);
+}
+
+template <uint32_t Stride, typename KeyVal, typename LoadKey>
+inline bool PoyoScanKeys(uint32_t track, uint32_t first, uint32_t last, uint32_t numKeys, double frame, double first0,
+                         const PsqLoader& keyValue, const PsqFrameStorer& storeIndex, KeyVal target, LoadKey loadKey,
+                         uint32_t& outKey) {
+    const double f3 = SubSingle(frame, first0);
+    const double f2 = PpcFmulsSingleCInline(f3, DequantU16(keyValue, static_cast<uint16_t>(numKeys)));
+    const uint16_t idx = QuantTo<uint16_t, int16_t, 5u>(storeIndex, PpcFmulsSingleCInline(GuestLoadFloat(track + 4u), f2));
+    if (idx >= numKeys) return false;
+    uint32_t key = first + static_cast<uint32_t>(idx) * Stride;
+    uint32_t steps = 0;
+    if (target < loadKey(key)) {
+        do {
+            if (key <= first || ++steps > numKeys) return false;
+            key -= Stride;
+        } while (target < loadKey(key));
+    } else {
+        do {
+            key += Stride;
+            if (key > last || ++steps > numKeys) return false;
+        } while (loadKey(key) <= target);
+        key -= Stride;
+    }
+    outKey = key;
+    return true;
+}
+
+// Host-float Hermite fast path for Poyo (same exactness guard as game_natives.cpp's Ops: normal/zero inputs,
+// FPSCR[NI] active, host FP exception flags clear, and no x86 +-2^-126 pre-round tininess gap; falls back to exact
+// Hermite on any edge case).
+inline bool PlainSingleBits(uint32_t bits) {
+    const uint32_t mag = bits & 0x7FFFFFFFu;
+    return mag == 0 || mag - 0x00800000u < 0x7F000000u;
+}
+inline double PoyoHermite(uint32_t r2, double dD, double spanD, double v0D, double v1D, double s0D, double s1D) {
+#if defined(__x86_64__) || defined(__aarch64__)
+    if (MkwHostNiActiveInline()) [[likely]] {
+        const float d = static_cast<float>(dD), span = static_cast<float>(spanD);
+        const float v0 = static_cast<float>(v0D), v1 = static_cast<float>(v1D);
+        const float s0 = static_cast<float>(s0D), s1 = static_cast<float>(s1D);
+        const uint32_t oneB = GuestLoad32(r2 - 24876u), twoB = GuestLoad32(r2 - 24872u),
+                       threeB = GuestLoad32(r2 - 24868u);
+        if (PlainSingleBits(__builtin_bit_cast(uint32_t, d)) && PlainSingleBits(__builtin_bit_cast(uint32_t, span)) &&
+            PlainSingleBits(__builtin_bit_cast(uint32_t, v0)) && PlainSingleBits(__builtin_bit_cast(uint32_t, v1)) &&
+            PlainSingleBits(__builtin_bit_cast(uint32_t, s0)) && PlainSingleBits(__builtin_bit_cast(uint32_t, s1)) &&
+            PlainSingleBits(oneB) && PlainSingleBits(twoB) && PlainSingleBits(threeB)) [[likely]] {
+            const float one = __builtin_bit_cast(float, oneB);
+            const float two = __builtin_bit_cast(float, twoB);
+            const float three = __builtin_bit_cast(float, threeB);
+            uint32_t band = UINT32_MAX;
+            const auto track = [&](float r) { band = std::min(band, (__builtin_bit_cast(uint32_t, r) << 1) - 1u); };
+            const auto mul = [&](float a, float b) { const float r = a * b; track(r); return r; };
+            const auto madd = [&](float a, float b, float c) { const float r = __builtin_fmaf(a, b, c); track(r); return r; };
+            const auto msub = [&](float a, float b, float c) { const float r = __builtin_fmaf(a, b, -c); track(r); return r; };
+            const float dv = v0 - v1;
+            const float est = PpcGetPs0Inline(PPC_Fres(PPC_PsFromScalarInline(spanD)));
+            const float twice = est + est;
+            const float sq = mul(est, est);
+            const float recip = -__builtin_fmaf(span, sq, -twice);
+            track(recip);
+            const float t = mul(d, recip);
+            const float tm1 = msub(d, recip, one);
+            const float a = msub(two, t, three);
+            const float f2 = mul(t, s1);
+            const float f4 = mul(d, tm1);
+            float f0 = mul(a, dv);
+            const float f1 = madd(tm1, s0, f2);
+            f0 = mul(t, f0);
+            f0 = madd(t, f0, v0);
+            const float res = madd(f4, f1, f0);
+            const uint32_t allExp = (__builtin_bit_cast(uint32_t, recip) & 0x7F800000u) == 0x7F800000u ||
+                                    (__builtin_bit_cast(uint32_t, f1) & 0x7F800000u) == 0x7F800000u ||
+                                    (__builtin_bit_cast(uint32_t, f0) & 0x7F800000u) == 0x7F800000u ||
+                                    (__builtin_bit_cast(uint32_t, res) & 0x7F800000u) == 0x7F800000u;
+            if (!allExp && band > 0x00FFFFFFu) [[likely]] {
+                return static_cast<double>(res);
+            }
+        }
+    }
+#endif
+    return Hermite(r2, dD, spanD, v0D, v1D, s0D, s1D).f1;
+}
+
+bool PoyoKeyFVS32(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1) {
+    const Settings& s = Config();
+    if (s.mode != kNative || s.off[kKeyFVS32] || !LeanReady() || !TrackHeaderOk(track) ||
+        !ValidGqrType(gqr[2], 4u, 6u) || !ValidGqrType(gqr[3], 5u, 7u) || !ValidGqrType(gqr[6], 5u, 7u, false))
+        return false;
+    const uint32_t numKeys = GuestLoad16(track);
+    const uint32_t first = track + 16u;
+    if (numKeys == 0 || !OneView(first, numKeys * 4u)) return false;
+    const uint32_t last = first + ((numKeys - 1u) << 2);
+    const PsqLoader keyFrame(gqr[2]), keyValue(gqr[3]), keySlope(gqr[6]);
+    const auto value = [&](uint32_t key) {
+        return ScaledScalar(track, DequantU16(keyValue, static_cast<uint16_t>((GuestLoad32(key) >> 12) & 0xFFFu)));
+    };
+    const double first0 = keyFrame.Scalar(first);
+    if (frame <= first0) { *outF1 = value(first); return true; }
+    if (keyFrame.Scalar(last) <= frame) { *outF1 = value(last); return true; }
+    uint32_t key = 0;
+    const uint32_t target = QuantTo<uint8_t, int8_t, 4u>(PsqFrameStorer(gqr[2]), frame);
+    if (!PoyoScanKeys<4u>(track, first, last, numKeys, frame, first0, keyValue, PsqFrameStorer(gqr[3]), target,
+                          GuestLoad8, key))
+        return false;
+    const double k0 = keyFrame.Scalar(key);
+    if (frame == k0) { *outF1 = value(key); return true; }
+    if (key >= last) return false;
+    const uint32_t w0 = GuestLoad32(key), w1 = GuestLoad32(key + 4u);
+    const double v0 = ScaledScalar(track, DequantU16(keyValue, static_cast<uint16_t>((w0 >> 12) & 0xFFFu)));
+    const double s0 = DequantU16(keySlope, static_cast<uint16_t>(static_cast<int32_t>(w0 << 20) >> 20));
+    const double v1 = ScaledScalar(track, DequantU16(keyValue, static_cast<uint16_t>((w1 >> 12) & 0xFFFu)));
+    const double s1 = DequantU16(keySlope, static_cast<uint16_t>(static_cast<int32_t>(w1 << 20) >> 20));
+    *outF1 = PoyoHermite(r2, SubSingle(frame, k0), SubSingle(keyFrame.Scalar(key + 4u), k0), v0, v1, s0, s1);
+    return true;
+}
+
+bool PoyoKeyFVS48(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1) {
+    const Settings& s = Config();
+    if (s.mode != kNative || s.off[kKeyFVS48] || !LeanReady() || !TrackHeaderOk(track) ||
+        !ValidGqrType(gqr[3], 5u, 7u) || !ValidGqrType(gqr[6], 5u, 7u) || !ValidGqrType(gqr[7], 5u, 7u, false))
+        return false;
+    const uint32_t numKeys = GuestLoad16(track);
+    const uint32_t first = track + 16u;
+    if (numKeys == 0 || !OneView(first, numKeys * 6u)) return false;
+    const uint32_t last = first + (numKeys - 1u) * 6u;
+    const PsqLoader keyFrame(gqr[6]), keyValue(gqr[3]), keySlope(gqr[7]);
+    const double first0 = keyFrame.Scalar(first);
+    if (frame <= first0) { *outF1 = ScaledScalar(track, keyValue.Scalar(first + 2u)); return true; }
+    if (keyFrame.Scalar(last) <= frame) { *outF1 = ScaledScalar(track, keyValue.Scalar(last + 2u)); return true; }
+    uint32_t key = 0;
+    const int32_t target = static_cast<int16_t>(QuantTo<uint16_t, int16_t, 5u>(PsqFrameStorer(gqr[6]), frame));
+    if (!PoyoScanKeys<6u>(track, first, last, numKeys, frame, first0, keyValue, PsqFrameStorer(gqr[3]), target,
+                          [](uint32_t a) { return static_cast<int32_t>(static_cast<int16_t>(GuestLoad16(a))); }, key))
+        return false;
+    const double k0 = keyFrame.Scalar(key);
+    if (frame == k0) { *outF1 = ScaledScalar(track, keyValue.Scalar(key + 2u)); return true; }
+    if (key >= last) return false;
+    const uint32_t next = key + 6u;
+    *outF1 = PoyoHermite(r2, SubSingle(frame, k0), SubSingle(keyFrame.Scalar(next), k0),
+                         ScaledScalar(track, keyValue.Scalar(key + 2u)), ScaledScalar(track, keyValue.Scalar(next + 2u)),
+                         keySlope.Scalar(key + 4u), keySlope.Scalar(next + 4u));
+    return true;
+}
+
+bool PoyoKeyFVS96(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1) {
+    const Settings& s = Config();
+    if (s.mode != kNative || s.off[kKeyFVS96] || !LeanReady() || !TrackHeaderOk(track) || !ValidGqrType(gqr[3], 5u, 7u))
+        return false;
+    const uint32_t numKeys = GuestLoad16(track);
+    const uint32_t first = track + 8u;
+    if (numKeys == 0 || !OneView(first, numKeys * 12u)) return false;
+    const uint32_t last = first + (numKeys - 1u) * 12u;
+    const double first0 = GuestLoadFloat(first);
+    if (frame <= first0) { *outF1 = GuestLoadFloat(first + 4u); return true; }
+    if (GuestLoadFloat(last) <= frame) { *outF1 = GuestLoadFloat(last + 4u); return true; }
+    uint32_t key = 0;
+    if (!PoyoScanKeys<12u>(track, first, last, numKeys, frame, first0, PsqLoader(gqr[3]), PsqFrameStorer(gqr[3]), frame,
+                           GuestLoadFloat, key))
+        return false;
+    const double k0 = GuestLoadFloat(key);
+    if (frame == k0) { *outF1 = GuestLoadFloat(key + 4u); return true; }
+    if (key >= last) return false;
+    *outF1 = PoyoHermite(r2, SubSingle(frame, k0), SubSingle(GuestLoadFloat(key + 12u), k0), GuestLoadFloat(key + 4u),
+                         GuestLoadFloat(key + 16u), GuestLoadFloat(key + 8u), GuestLoadFloat(key + 20u));
+    return true;
+}
+
+bool PoyoCameraMtx(uint32_t handle, uint32_t out, uint32_t gqr0, uint32_t* outR3) {
+    const Settings& s = Config();
+    if (s.mode != kNative || s.off[kCameraMtx] || gqr0 != 0 || !LeanReady()) return false;
+    if (out == 0) {
+        *outR3 = handle;
+        return true;
+    }
+    const uint32_t cam = GuestLoad32(handle);
+    if (cam == 0) {
+        *outR3 = handle;
+        return true;
+    }
+    if ((GuestLoad32(cam + 0x70u) & 8u) == 0) return false;
+    if ((cam != out && Overlap(cam, 48u, out, 48u)) || !OneView(cam, 48u) || !PlainRange(out, 48u)) return false;
+    uint8_t* const m = Window();
+    const uint32_t c = Canonical(out);
+    CopyPsqRows(m + c, m + Canonical(cam), 3);
+    MarkPair(c);
+    MarkPair(c + 40u);
+    *outR3 = cam;
+    return true;
+}
+}  // namespace g3dcalc
+extern "C" bool G3dCalc_PoyoKeyFVS32(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1) {
+    return g3dcalc::PoyoKeyFVS32(r2, track, frame, gqr, outF1);
+}
+extern "C" bool G3dCalc_PoyoKeyFVS48(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1) {
+    return g3dcalc::PoyoKeyFVS48(r2, track, frame, gqr, outF1);
+}
+extern "C" bool G3dCalc_PoyoKeyFVS96(uint32_t r2, uint32_t track, double frame, const uint32_t* gqr, double* outF1) {
+    return g3dcalc::PoyoKeyFVS96(r2, track, frame, gqr, outF1);
+}
+extern "C" bool G3dCalc_PoyoCameraMtx(uint32_t handle, uint32_t out, uint32_t gqr0, uint32_t* outR3) {
+    return g3dcalc::PoyoCameraMtx(handle, out, gqr0, outR3);
+}
+extern "C" bool G3dCalc_PoyoToMtx33(uint32_t dst, uint32_t src, uint32_t gqr0) {
+    if (gqr0 != 0 || !g3dcalc::LeanReady() || !g3dcalc::OneView(src, 48u) || !g3dcalc::PlainRange(dst, 36u))
+        return false;
+    g3dcalc::ToMtx33(dst, src);
+    return true;
+}
+extern "C" bool G3dCalc_TryMtx44Copy(CpuContext* ctx) {
+    return g3dcalc::TryLeaf<g3dcalc::kMtx44Copy>(ctx, g3dcalc::Mtx44CopyNative);
+}
+extern "C" bool G3dCalc_TryLightSettingCopy(CpuContext* ctx) {
+    return g3dcalc::TryLeaf<g3dcalc::kLightSettingCopy>(ctx, g3dcalc::LightSettingCopyNative);
+}
+extern "C" bool G3dCalc_TryMemcpy(CpuContext* ctx) {
+    return g3dcalc::TryLeaf<g3dcalc::kMemcpy>(ctx, g3dcalc::MemcpyNative);
+}
+extern "C" bool G3dCalc_TryEnvTexMtx(CpuContext* ctx) {
+    return g3dcalc::TryLeaf<g3dcalc::kEnvTexMtx>(ctx, g3dcalc::EnvTexMtxNative);
+}
+#endif
 
 // The fps log's window line (vi.cpp NSMBW_LOG_FPS, through G3dNativeLogStats): per native, calls per frame and how
 // they went.

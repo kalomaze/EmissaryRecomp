@@ -30,6 +30,7 @@
 #endif
 #if MKW_LEAN_MEMORY
 #include "lean_window.h"  // the window's address space and its backing, per OS
+#include "poyo_bridge.h"
 #if defined(__linux__)
 #include <unistd.h>  // sysconf
 #endif
@@ -158,6 +159,14 @@ void MemoryInline::WriteResolvedFallback(uint32_t addr, T value) {
                 std::memory_order_relaxed) == 0 &&
             RecompMod::g_executableWriteGuardPages[last >> RecompMod::kExecutableWriteGuardPageShift].load(
                 std::memory_order_relaxed) == 0) {
+#if MKW_POYO
+            const uint8_t* const cp = BrawlDirtyMemory::codePolicy;
+            if (cp && ((cp[(addr & MemoryInline::kLeanMask) >> 12] | cp[(last & MemoryInline::kLeanMask) >> 12]) & 2u)) {
+                const T swapped = MaybeByteSwap(value);
+                PoyoBridge::WriteCode(addr, &swapped, sizeof(T));
+                return;
+            }
+#endif
             BrawlDirtyMemory::Mark(addr, sizeof(T));
             const T swapped = MaybeByteSwap(value);
             std::memcpy(LeanHost(addr), &swapped, sizeof(T));
@@ -295,6 +304,9 @@ void StoreViewSync(const uint8_t* policy);
 // regions or in MMIO, as before), except a store starting in the page before a head-open page that ends in that page's
 // first bytes; elsewhere that is when WriteResolvedFallback's fast exit did the same marks and bytes.
 void RefreshLeanStorePolicy() {
+#if MKW_POYO
+    return;  // Poyo's GuestMemory owns the store policy (memory_access.h)
+#else
     constexpr uint64_t kChunks = MemoryInline::kLeanWindowSize >> MemoryInline::kLeanPolicyShift;
     constexpr uint32_t kShift = MemoryInline::kLeanPolicyShift;
     static_assert(MemoryInline::kLeanPolicyShift == RecompMod::kExecutableWriteGuardPageShift,
@@ -361,6 +373,7 @@ void RefreshLeanStorePolicy() {
     for (uint64_t chunk = 0; chunk + 1 < kChunks; ++chunk)
         rangePolicy[chunk] = static_cast<uint8_t>(own[chunk] | own[chunk + 1]);
     StoreViewSync(own.data());
+#endif
 }
 
 // The window is reserved address space on every OS (Memory::Init), which backs only what is in use, the same ranges
@@ -818,6 +831,16 @@ void WriteScalar(uint32_t address, T value) {
         backtrace_symbols_fd(frames, count, 2);
     }
 #endif
+#if MKW_POYO
+    const uint32_t canon = address & MemoryInline::kLeanMask;
+    const bool isMmio = canon >= 0x0C000000u && canon < 0x0E000000u;
+    if (!isMmio) {
+        PoyoBridge::WriteCode(address, &stored, sizeof(T));
+    } else {
+        std::memcpy(ptr, &stored, sizeof(T));
+    }
+    return;
+#endif
     BrawlDirtyMemory::Mark(address,sizeof(T));
     // Executable ranges are registered at their bank's primary view: a store through any other (a MEM1 mirror, an
     // uncached or physical view) is checked at the address of the same bytes there.
@@ -903,6 +926,16 @@ void Memory::Init(const Config& config) {
     // Linux and Windows reserve the aliased view around it (lean_window.h, g_aliased): 64 KiB below, the window and its
     // four aliases, the tail, 64 KiB after (BRAWL_LEAN_ALIAS=0: the window alone), and make the store view of it
     // (g_storeView; BRAWL_LEAN_STORE_VIEW=0: none, every alias read-write).
+#if MKW_POYO
+    // Poyo's GuestMemory is the window (poyo_bridge.h): it backs the banks (MEM1's copies as one shared memory, with
+    // one set of dirty marks), the MMIO window and its tables. Adopt it.
+    uint8_t* const window = PoyoBridge::Base();
+    MemoryInline::SetLeanBase(window);
+    BrawlDirtyMemory::leanBlocks = window + MemoryInline::kLeanDirtyOffset;
+    BrawlDirtyMemory::flatBase = reinterpret_cast<uintptr_t>(window);
+    BrawlDirtyMemory::codePolicy = window + MemoryInline::kLeanPolicyOffset;
+    g_leanBankCopies = LeanBankLayout(config.regions);
+#else
     static uint8_t* const window = [] {
 #if defined(__linux__) || defined(_WIN32)
         const char* const env = std::getenv("BRAWL_LEAN_ALIAS");
@@ -951,16 +984,12 @@ void Memory::Init(const Config& config) {
     BrawlDirtyMemory::flatBase = reinterpret_cast<uintptr_t>(window);
     g_leanBankCopies = LeanBankLayout(config.regions);
     MapLeanBanks(g_leanBankCopies, window);
-    // With the store view the JIT marks a store group's bytes once its leader's own store went through (jit_x64_mem.cpp):
-    // the marks of a group's other bytes may lie past a region's slice (where that store then faults), and it finds the marks
-    // from the unmasked address of a cached-view store, so a group starting below 0x80000000 marks up to 3 bytes below the
-    // map. The whole map and the 64 KiB under it are backed so that they land somewhere; nothing reads the marks outside the
-    // regions, and untouched pages cost nothing.
     if (LeanWindow::g_storeView) {
         BackLeanWindow(MemoryInline::kLeanDirtyOffset - (uint64_t{1} << MemoryInline::kLeanChunkShift),
                        uint64_t{1} << MemoryInline::kLeanChunkShift);
         BackLeanWindow(MemoryInline::kLeanDirtyOffset, BrawlDirtyMemory::kLeanDirtyBlocks + 1);
     }
+#endif  // MKW_POYO
 #else
     // Cached, uncached and physical guest aliases share one allocation per RAM
     // bank. Other configured regions own their storage independently.

@@ -261,7 +261,13 @@ std::string LoadProblem(const Snapshot& s) {
 int Slot() { return g_slot; }
 void SetSlot(int slot) { g_slot = std::clamp(slot, 0, kSlots - 1); }
 bool Exists(int slot) { return slot >= 0 && slot < kSlots && g_states[slot].valid; }
+// MKW_POYO: unavailable. A state copies host stacks and longjmps into them, and Poyo's compiled frames (host
+// return addresses into its code arena, which it may reclaim) cannot be copied or resumed that way.
+#if MKW_POYO
+bool Available() { return false; }
+#else
 bool Available() { return !DetClock::Enabled(); }
+#endif
 void RequestSave() { if (Available()) g_request = 1; }
 void RequestLoad() { if (Available()) g_request = 2; }
 
@@ -298,6 +304,10 @@ void MarkStackTop(void* top) { g_fibers[HostContext::Current()].top = static_cas
 }
 
 [[gnu::noinline]] void SwitchFiber(void* target) {
+#if MKW_POYO
+    HostContext::Switch(target);  // no resume point: states are off (Available)
+    return;
+#endif
     FiberSlot& slot = g_fibers[HostContext::Current()];
     slot.stackPointer = static_cast<char*>(HostContext::StackPointer());
     if (setjmp(slot.jmp) == 0) {
