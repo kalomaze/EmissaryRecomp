@@ -1,0 +1,254 @@
+diff --git a/core/compat/include/jni/AndroidCommon/AndroidCommon.h b/core/compat/include/jni/AndroidCommon/AndroidCommon.h
+new file mode 100644
+index 00000000..a3e7f397
+--- /dev/null
++++ b/core/compat/include/jni/AndroidCommon/AndroidCommon.h
+@@ -0,0 +1,65 @@
++// Copyright 2026 Brawl Online
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The standalone core on Android (EmissaryRecomp's app): a stand-in for Dolphin's
++// Source/Android/jni/AndroidCommon/AndroidCommon.h, which Common's FileUtil and IOFile include on
++// Android for Storage Access Framework paths (content:// URIs). Dolphin's Android app resolves those
++// through its Java side; the recomp's app hands the runtime plain file paths only (its own storage),
++// so no path is content and the content operations all fail.
++
++#pragma once
++
++#include <ios>
++#include <span>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include <jni.h>
++
++inline bool IsPathAndroidContent(std::string_view)
++{
++  return false;
++}
++
++inline std::string OpenModeToAndroid(std::string mode)
++{
++  return mode;
++}
++
++inline std::string OpenModeToAndroid(std::ios_base::openmode)
++{
++  return {};
++}
++
++inline int OpenAndroidContent(std::string_view, std::string_view)
++{
++  return -1;
++}
++
++inline bool DeleteAndroidContent(std::string_view)
++{
++  return false;
++}
++
++// Dolphin's convention: -1 when the content doesn't exist, -2 for a directory, else the size.
++inline jlong GetAndroidContentSizeAndIsDirectory(std::string_view)
++{
++  return -1;
++}
++
++inline std::string GetAndroidContentDisplayName(std::string_view)
++{
++  return {};
++}
++
++inline std::vector<std::string> GetAndroidContentChildNames(std::string_view)
++{
++  return {};
++}
++
++inline std::vector<std::string> DoFileSearchAndroidContent(std::string_view,
++                                                           std::span<const std::string_view>, bool)
++{
++  return {};
++}
+diff --git a/core/compat/src/Compat.cpp b/core/compat/src/Compat.cpp
+index d34111f2..1c27b3c9 100644
+--- a/core/compat/src/Compat.cpp
++++ b/core/compat/src/Compat.cpp
+@@ -111,6 +111,13 @@ private:
+ 
+ void InitCompat(const std::string& user_dir)
+ {
++#ifdef ANDROID
++  // Dolphin's Common finds Sys/ (Rollback's data, the UI's fonts and art) beside the executable
++  // everywhere but on Android, where it must be told. EmissaryRecomp's app unpacks Sys/ from its APK
++  // and names it in BRAWL_ONLINE_SYS_DIR.
++  if (const char* sys = std::getenv("BRAWL_ONLINE_SYS_DIR"); sys && *sys)
++    File::SetSysDirectory(sys);
++#endif
+   File::SetUserPath(D_USER_IDX, user_dir);
+   File::CreateFullPath(File::GetUserPath(D_CONFIG_IDX));
+   File::CreateFullPath(File::GetUserPath(D_LOGS_IDX));
+diff --git a/core/include/BrawlOnline/Online/RoomMessages.h b/core/include/BrawlOnline/Online/RoomMessages.h
+index 4f027ab8..578a321a 100644
+--- a/core/include/BrawlOnline/Online/RoomMessages.h
++++ b/core/include/BrawlOnline/Online/RoomMessages.h
+@@ -278,7 +278,7 @@ std::optional<View> ParseView(const picojson::object& o, std::string* why);
+ std::string HelloJson(const std::string& uid, const std::string& play_key,
+                       const std::string& app_version, const std::string& platform,
+                       const std::string& chat_key = {}, const std::string& engine = {},
+-                      const std::string& engine_version = {});
++                      const std::string& engine_version = {}, const std::string& device = {});
+ enum class Op : u8
+ {
+   Poll = 0,
+diff --git a/core/include/BrawlOnline/Online/User.h b/core/include/BrawlOnline/Online/User.h
+index 9cf89542..752e39e6 100644
+--- a/core/include/BrawlOnline/Online/User.h
++++ b/core/include/BrawlOnline/Online/User.h
+@@ -40,17 +40,35 @@ constexpr char APP_VERSION[] = "0.1.0";
+ 
+ // The platform this build is published for, sent as `platform` with APP_VERSION: the mm server
+ // holds each platform to its own update feed's newest build (the macOS one goes live later, and
+-// so can the arm64 Linux one: its own build and feed, latest-linux-arm64.yml).
++// so can the arm64 Linux one: its own build and feed, latest-linux-arm64.yml). Android is
++// EmissaryRecomp's app only (no Dolphin of ours runs there): mm holds it to the recomp release that
++// has an Android download (server/crates/mm/src/versions.rs).
++#if defined(__APPLE__)
++#include <TargetConditionals.h>
++#endif
+ #if defined(_WIN32)
+ constexpr char APP_PLATFORM[] = "win";
++#elif defined(__APPLE__) && TARGET_OS_IPHONE
++constexpr char APP_PLATFORM[] = "ios";
+ #elif defined(__APPLE__)
+ constexpr char APP_PLATFORM[] = "mac";
++#elif defined(__ANDROID__)
++constexpr char APP_PLATFORM[] = "android";
+ #elif defined(__aarch64__)
+ constexpr char APP_PLATFORM[] = "linux-arm64";
+ #else
+ constexpr char APP_PLATFORM[] = "linux";
+ #endif
+ 
++// The kind of device this build runs on, sent as `device` in mm's hello and tickets: the queues
++// (Unranked, Ranked, 2v2) match a phone or tablet only with phones and tablets, a computer only
++// with computers (server/crates/common/src/client_device.rs). Direct and rooms pair anyone.
++#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
++constexpr char APP_DEVICE[] = "mobile";
++#else
++constexpr char APP_DEVICE[] = "desktop";
++#endif
++
+ // Compares two "major.minor.patch[-pre]" versions like Slippi's semver check: -1, 0 or 1.
+ // Missing or non-numeric parts count as 0; a pre-release sorts before the release.
+ int CompareVersions(const std::string& a, const std::string& b);
+diff --git a/core/src/Online/Matchmaking.cpp b/core/src/Online/Matchmaking.cpp
+index 00e58850..b6dbfeeb 100644
+--- a/core/src/Online/Matchmaking.cpp
++++ b/core/src/Online/Matchmaking.cpp
+@@ -927,6 +927,8 @@ void Matchmaking::StartMatchmaking()
+   request["search"] = picojson::value(std::move(search));
+   request["appVersion"] = picojson::value(APP_VERSION);
+   request["platform"] = picojson::value(APP_PLATFORM);
++  // Phone or computer: the queues match each only with its own kind (User.h, APP_DEVICE).
++  request["device"] = picojson::value(APP_DEVICE);
+   // Which engine runs the game (Dolphin or EmissaryRecomp), for mm's logs and numbers.
+   const BrawlOnline::EngineIdentity engine = BrawlOnline::ThisEngine();
+   request["engine"] = picojson::value(engine.name);
+diff --git a/core/src/Online/RoomMessages.cpp b/core/src/Online/RoomMessages.cpp
+index 5d150933..873595f7 100644
+--- a/core/src/Online/RoomMessages.cpp
++++ b/core/src/Online/RoomMessages.cpp
+@@ -763,7 +763,7 @@ Message Parse(const std::string& packet)
+ std::string HelloJson(const std::string& uid, const std::string& play_key,
+                       const std::string& app_version, const std::string& platform,
+                       const std::string& chat_key, const std::string& engine,
+-                      const std::string& engine_version)
++                      const std::string& engine_version, const std::string& device)
+ {
+   picojson::object user;
+   user["uid"] = picojson::value(uid);
+@@ -781,6 +781,8 @@ std::string HelloJson(const std::string& uid, const std::string& play_key,
+     o["engineVersion"] = picojson::value(engine_version);
+   // Who this build can play: a room starts only with players of the same one.
+   o["netcode"] = picojson::value(static_cast<double>(BrawlOnline::NETCODE_VERSION));
++  if (!device.empty())
++    o["device"] = picojson::value(device);
+   // This build sends `game-alive` while its emulation runs (Online/GameAlive.h).
+   o["gameAlive"] = picojson::value(true);
+   // ... and plays a 2v2 party's pair room (docs/design/2v2.md, "The pair room").
+diff --git a/core/src/Online/Rooms.cpp b/core/src/Online/Rooms.cpp
+index 46834dac..ade5fca9 100644
+--- a/core/src/Online/Rooms.cpp
++++ b/core/src/Online/Rooms.cpp
+@@ -1617,7 +1617,7 @@ void Thread()
+         {
+           const BrawlOnline::EngineIdentity engine = BrawlOnline::ThisEngine();
+           Send(peer, HelloJson(info.uid, info.play_key, APP_VERSION, APP_PLATFORM, chat_key,
+-                               engine.name, engine.version));
++                               engine.name, engine.version, APP_DEVICE));
+           s.conn = Conn::Hello;
+           ++s.hellos;
+           conn_started = now;
+diff --git a/core/src/Rollback/GameplaySession.cpp b/core/src/Rollback/GameplaySession.cpp
+index eb9bc20c..a48de6ac 100644
+--- a/core/src/Rollback/GameplaySession.cpp
++++ b/core/src/Rollback/GameplaySession.cpp
+@@ -4872,6 +4872,23 @@ std::array<Cleared, 2 * LAYERS + 1> s_cleared;
+ int s_count = 0;
+ u64 s_passes = 0;  // gprb_status resim_hidden_passes
+ 
++// Every re-run pass hidden, the last one too, for an engine that shows the last real frame's picture again after an
++// update instead of the last re-run's (EmissaryRecomp on Android: a re-run with its layers drawn costs about twice a
++// hidden one on a phone, and a rollback is mostly one pass). The correction then shows one frame later.
++// PPR_GPRB_RESIM_HIDE_LAST=1/0 sets it on any platform; on by default on Android.
++bool HideLast()
++{
++  static const bool on = [] {
++    const char* v = std::getenv("PPR_GPRB_RESIM_HIDE_LAST");
++#if defined(__ANDROID__)
++    return !v || std::strcmp(v, "0") != 0;
++#else
++    return v && std::strcmp(v, "1") == 0;
++#endif
++  }();
++  return on;
++}
++
+ bool Enabled()
+ {
+   static const bool enabled = [] {
+@@ -8803,7 +8820,10 @@ bool RunFrame(const Core::CPUThreadGuard& guard)
+     s.mutex.lock();
+   }
+   // Only another re-run pass follows this one: nobody sees its picture (ResimHide).
+-  if (s.mode != Mode::Playback && s.resim_pass && i + 2 < s.ops.adv_count && ResimHide::Enabled())
++  // Android hides the last re-run too (ResimHide::HideLast): the engine shows the last real frame's picture again on
++  // the frame after the update (EmissaryRecomp's VI_HLE_BeginLightResim) instead of this pass's.
++  if (s.mode != Mode::Playback && s.resim_pass && (i + 2 < s.ops.adv_count || ResimHide::HideLast()) &&
++      ResimHide::Enabled())
+     ResimHide::Hide(system);
+   SetLoopDefault();
+   SetWhere("guest");
+diff --git a/core/standalone/CMakeLists.txt b/core/standalone/CMakeLists.txt
+index 9347312e..4c98f9cd 100644
+--- a/core/standalone/CMakeLists.txt
++++ b/core/standalone/CMakeLists.txt
+@@ -131,6 +131,8 @@ if(APPLE)
+ endif()
+ if(WIN32)
+   list(APPEND BO_COMMON_SOURCES Logging/ConsoleListenerWin.cpp)
++elseif(ANDROID)
++  list(APPEND BO_COMMON_SOURCES Logging/ConsoleListenerDroid.cpp)  # logcat (ConsoleListener.h has no colour there)
+ else()
+   list(APPEND BO_COMMON_SOURCES Logging/ConsoleListenerNix.cpp)
+ endif()
+@@ -204,6 +206,9 @@ target_link_libraries(brawl_online_common PUBLIC fmt::fmt enet::enet
+ if(WIN32)
+   # qwave: Online/MatchQoS.cpp marks a match's traffic as voice (qWAVE).
+   target_link_libraries(brawl_online_common PUBLIC ws2_32 iphlpapi winmm shlwapi bcrypt qwave)
++elseif(ANDROID)
++  # Bionic has pthreads in libc (no libpthread); log: Common's ConsoleListenerDroid.cpp.
++  target_link_libraries(brawl_online_common PUBLIC log ${CMAKE_DL_LIBS})
+ else()
+   target_link_libraries(brawl_online_common PUBLIC pthread ${CMAKE_DL_LIBS})
+ endif()

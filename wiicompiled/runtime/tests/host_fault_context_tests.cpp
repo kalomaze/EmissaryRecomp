@@ -5,6 +5,7 @@
 #include <csetjmp>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -142,22 +143,33 @@ int main() {
 #if defined(__linux__) && defined(__aarch64__)
     // Exclusive loads require natural alignment even when ordinary unaligned
     // loads are supported. The page is accessible: mprotect cannot fix this.
+    // Some cores (the Galaxy S24 Ultra's) complete it instead: then there is no fault to report, and nothing to check.
     alignas(16) unsigned char storage[16]{};
+    volatile bool exclusiveFaulted = true;
     if (sigsetjmp(recovery, 1) == 0) {
         uint64_t value;
         asm volatile("ldxr %0, [%1]" : "=r"(value) : "r"(storage + 1) : "memory");
-        std::abort();
+        exclusiveFaulted = false;
     }
-    Require(capturedSignal == SIGBUS && capturedCode == BUS_ADRALN);
-    Require(!admitted);
+    if (exclusiveFaulted) {
+        Require(capturedSignal == SIGBUS && capturedCode == BUS_ADRALN);
+        Require(!admitted);
+    } else {
+        std::fputs("skipped: this CPU completes an unaligned exclusive load\n", stderr);
+    }
 #endif
 #if defined(__linux__)
     // A truncated backing file still has a writable VM mapping. mprotect
     // succeeds but cannot materialize a page beyond EOF: retrying loops.
-    char name[] = "/tmp/brawl-fault-XXXXXX";
-    const int fd = mkstemp(name);
+    const char* const tmp = std::getenv("TMPDIR");
+#if defined(__ANDROID__)
+    std::string name = std::string(tmp && *tmp ? tmp : "/data/local/tmp") + "/brawl-fault-XXXXXX";  // no /tmp
+#else
+    std::string name = std::string(tmp && *tmp ? tmp : "/tmp") + "/brawl-fault-XXXXXX";
+#endif
+    const int fd = mkstemp(name.data());
     Require(fd >= 0);
-    Require(unlink(name) == 0);
+    Require(unlink(name.c_str()) == 0);
     Require(ftruncate(fd, static_cast<off_t>(pageSize)) == 0);
     void* filePage = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     Require(filePage != MAP_FAILED);

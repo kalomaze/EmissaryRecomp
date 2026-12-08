@@ -216,6 +216,9 @@ const char* adapter_name() noexcept;
 bool adapter_integrated() noexcept;
 const char* backend_name() noexcept;
 
+// Android on Adreno: AURORA_VULKAN_DRIVER=<dir>/<driver>.so loads that Vulkan driver (Mesa Turnip) through
+// libadrenotools in place of the system one. Call before the window is made (SDL loads Vulkan then).
+void load_custom_vulkan_driver() noexcept;
 bool initialize(AuroraBackend backend);
 // ---- a lost device ----
 // A device the driver has taken away (VK_ERROR_DEVICE_LOST, DXGI_ERROR_DEVICE_REMOVED: a driver reset, a GPU fault, a

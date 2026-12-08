@@ -79,6 +79,40 @@ inline Context X86Context(uint64_t trap, uint64_t error) noexcept {
     return result;
 }
 
+// No ESR record (Android's ARM translation, berberis / libndk_translation, delivers arm64 guest signals without
+// one): the faulting instruction itself says whether it loads or stores. Only the A64 load/store classes the
+// compiler emits for guest memory are recognised; anything else stays Unknown (not recoverable).
+inline Context ArmInstructionContext(const void* pc) noexcept {
+    Context result;
+    if (!pc) return result;
+    uint32_t insn;
+    std::memcpy(&insn, pc, 4);
+    if ((insn & 0x0a000000u) != 0x08000000u) return result;  // op0 x1x0: loads and stores
+    const bool vector = (insn >> 26) & 1;
+    const uint32_t group = (insn >> 27) & 7;  // bits 29:27
+    bool write;
+    if ((insn & 0x3f000000u) == 0x08000000u) {
+        write = ((insn >> 22) & 1) == 0;  // exclusive / ordered: L
+    } else if (group == 5) {
+        write = ((insn >> 22) & 1) == 0;  // pair: L
+    } else if (group == 7) {
+        // Single register: unsigned offset (bit 24), or bit 21 clear (unscaled, pre/post), or register offset /
+        // atomics (bit 21 set; bits 11:10 = 10 register offset, 00 atomic memory operation).
+        if (!((insn >> 24) & 1) && ((insn >> 21) & 1)) {
+            const uint32_t kind = (insn >> 10) & 3;
+            if (kind == 0) { result.access = Access::Write; result.mappingFault = true; return result; }  // read-modify-write
+            if (kind != 2) return result;
+        }
+        const uint32_t opc = (insn >> 22) & 3;
+        write = vector ? (opc & 1) == 0 : opc == 0;
+    } else {
+        return result;  // literal loads (PC-relative) and SIMD structure loads: not guest memory
+    }
+    result.access = write ? Access::Write : Access::Read;
+    result.mappingFault = true;
+    return result;
+}
+
 inline Context LinuxArmContext(const void* reserved, size_t length) noexcept {
     // Linux UAPI asm/sigcontext.h requires ESR records inside __reserved[],
     // never in extra_context. Do not follow extension pointers from a handler.
@@ -116,6 +150,12 @@ inline Context Decode(const void* raw) noexcept {
 #elif defined(__linux__) && defined(__aarch64__)
     result = LinuxArmContext(context->uc_mcontext.__reserved, sizeof(context->uc_mcontext.__reserved));
     result.instruction = reinterpret_cast<const void*>(context->uc_mcontext.pc);
+#if defined(__ANDROID__)
+    if (result.access == Access::Unknown) {
+        result = ArmInstructionContext(result.instruction);
+        result.instruction = reinterpret_cast<const void*>(context->uc_mcontext.pc);
+    }
+#endif
 #elif defined(__linux__) && defined(__x86_64__)
     result = X86Context(context->uc_mcontext.gregs[REG_TRAPNO], context->uc_mcontext.gregs[REG_ERR]);
     result.instruction = reinterpret_cast<const void*>(context->uc_mcontext.gregs[REG_RIP]);

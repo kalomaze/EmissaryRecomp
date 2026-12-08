@@ -83,6 +83,9 @@ def main():
                         help='where --brawl-online=lock fetches the core (shared by build directories)')
     parser.add_argument('--release-version', default='',
                         help='the release this build is (v0.7.0), built in and logged; default: none (a dev build)')
+    parser.add_argument('--translate-only', action='store_true',
+                        help='stop after the translation (build/source/wiicompiled/generated): a cross build, such as '
+                             "tools/android/build.ps1's, compiles it itself")
     parser.add_argument('--code-variants', type=Path,
                         help="a mod's code-variant spec (projects/brawl/tools/gen_variant_spec.py): its patched "
                              'functions are translated as it patches them, beside the unmodified translation')
@@ -282,15 +285,20 @@ def build_game(args, game, build):
         run(sys.executable, wc / 'projects/brawl/tools/build_modules.py', game / 'files/module',
             decomp / 'config/RSBE01_02', inputs / 'brawl_modules.rel', wc, inputs / 'main.dol')
         project = 'projects/brawl/recomp.yml'
-        # Rev 2 matches doldecomp's 127 input hashes and the checked-in runtime module
-        # layout. Retain upstream's rev 1 pin; select this additional known executable
-        # only in the staged build configuration. Unknown images still fail validation. Starting from the
-        # checked-in file each time lets a build directory switch between the two revisions.
-        actual = hashlib.sha256((inputs / 'main_translate.dol').read_bytes()).hexdigest()
-        config = (ROOT / 'wiicompiled' / project).read_text()
-        if actual == '27e3afd3e877e64c84cad2de5f0c0b04fe338813aa7aea5d8b19b509b7ab2ac6':
-            config = re.sub(r'(?m)^(    sha256:) [a-f0-9]+$', rf'\1 {actual}', config, count=1)
-        (wc / project).write_text(config)
+        # Revision 2 is revision 1 with one byte changed in main.dol: the operand of its revision check (li r7,2 at
+        # 0x8001BC9C). Translate revision 1's code whichever disc this is: the runtime hands a revision 2 disc
+        # revision 1's disc ID (hle/storage/dvd.cpp), so translated revision 2 code would see a different disc and
+        # stop at "Please insert the Super Smash Bros. Brawl Game Disc.". The result is revision 1's pinned file.
+        translate_dol = inputs / 'main_translate.dol'
+        dol_bytes = bytearray(translate_dol.read_bytes())
+        if hashlib.sha256(dol_bytes).hexdigest() == '27e3afd3e877e64c84cad2de5f0c0b04fe338813aa7aea5d8b19b509b7ab2ac6':
+            revision_operand = 0x11A1F  # file offset of 0x8001BC9F (.text1)
+            if dol_bytes[revision_operand] != 2:
+                raise RuntimeError('main.dol revision 2: the revision check is not where expected')
+            dol_bytes[revision_operand] = 1
+            translate_dol.write_bytes(dol_bytes)
+            print('main.dol is revision 2: translating it as revision 1 (one byte)', flush=True)
+        (wc / project).write_text((ROOT / 'wiicompiled' / project).read_text())
         run(dotnet, translator, 'translate-recursive', '0x8000403C', '--project', project,
             '--outdir', 'generated/functions', '--output-metadata', 'generated/base_translation_output.json',
             '--production-source-bundle', 'generated/base_translation_sources.bin', '--no-function-files',
@@ -302,6 +310,9 @@ def build_game(args, game, build):
             '--native-source-dir', 'runtime/src', '--out', 'generated/build_shards', '--base-shards', '600',
             *(['--code-variants', 'generated/code_variants'] if variants else []), cwd=wc)
         translated_stamp.write_text(translation_key)
+    if args.translate_only:
+        print(f'Translated: {wc / "generated"}', flush=True)
+        return
     compilers = f'{shutil.which("clang")}\n{shutil.which("clang++")}'
     compilers_stamp = build / 'native-compilers.txt'
     if compilers_stamp.exists() and compilers_stamp.read_text() != compilers:

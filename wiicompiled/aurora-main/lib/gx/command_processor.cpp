@@ -3342,11 +3342,15 @@ static void dump_draw(char kind, GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, c
   int n = std::snprintf(line, sizeof(line), "%u %c p%02x f%u n%u v%016llx", s_drawDumpIndex++, kind,
                         static_cast<u32>(prim), static_cast<u32>(fmt), vtxCount,
                         static_cast<unsigned long long>(dump_digest(gfx::staged_bytes(0, vertRange), vertRange.size)));
+  // Every format passed in is a literal below; the NDK makes -Wformat-security an error.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-security"
   const auto append = [&](const char* format, auto... args) {
     if (n >= 0 && n < static_cast<int>(sizeof(line))) {
       n += std::snprintf(line + n, sizeof(line) - n, format, args...);
     }
   };
+#pragma clang diagnostic pop
   if (pipelineState != nullptr) {
     // Uniforms: bytes 0-3 are the draw's vertex offset and 32.. its arrays' offsets in this frame's staging.
     u64 uniformDigest = 0;

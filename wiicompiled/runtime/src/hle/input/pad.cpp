@@ -9,6 +9,7 @@
 #include "runtime_config.h"
 #include "save_states.h"
 #include "settings_overlay.h"
+#include "touch_pad.h"
 #include "pplus_si_codes.h"
 
 #include <algorithm>
@@ -210,6 +211,8 @@ static uint32_t ReadLocalPads(PADStatus* statuses)
     InputBindings::Apply(statuses);
     // Brawl Online: the ports as Dolphin's Controllers settings have them (when the player set them up there).
     BrawlOnlineCore::ApplyDolphinControls(statuses);
+    // The Android app's on-screen controller, on port 1.
+    TouchPad::Apply(statuses);
     // Test scripts last, and alone: a key or mouse button pressed at the PC during a scripted run must not reach
     // the game (the keyboard pad maps the mouse buttons to A and B).
     // A script's channel field drives that port (a second player's picks in a scripted match).
@@ -266,6 +269,7 @@ bool PAD_HLE_PeekLocalPads(FrameInput::GcPad* pads)
     FillTriggersHeldByButtons(statuses);
     InputBindings::Apply(statuses, true);
     BrawlOnlineCore::ApplyDolphinControls(statuses, true);
+    TouchPad::Apply(statuses);
     for (uint32_t port = 0; port < PAD_CHANMAX; ++port) {
         const PADStatus& s = statuses[port];
         pads[port] = {s.err == PAD_ERR_NONE, s.button, s.stickX, s.stickY, s.substickX, s.substickY,

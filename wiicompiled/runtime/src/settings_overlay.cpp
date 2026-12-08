@@ -35,6 +35,7 @@ extern "C" uint8_t* aurora_load_png_rgba(const char* path, uint32_t* width, uint
 #include "generated/RuntimeConfig.h"
 #include "wii_remote_input.h"
 #include "brawl_online_core.h"
+#include "touch_pad.h"
 
 #include <imgui.h>
 #include <SDL3/SDL_dialog.h>
@@ -141,7 +142,11 @@ int g_displayMode = [] {
 }();
 bool g_skipUnreadyPipelines = RuntimeConfigFile::SkipUnreadyPipelines(true);
 bool g_disableCopyFilter = RuntimeConfigFile::DisableCopyFilter(true);
+#if defined(__ANDROID__)
+bool g_showFps = RuntimeConfigFile::ShowFps(true);  // on by default on a phone, as Brawl Online's Dolphin shows FPS
+#else
 bool g_showFps = RuntimeConfigFile::ShowFps(false);  // off unless turned on
+#endif
 bool g_frameGraph = RuntimeConfigFile::FrameGraph(false);
 std::atomic<bool> g_vsync{RuntimeConfigFile::VSync(false)};  // auto (no true/false key) starts off: UpdateAutoVSync
 #if defined(__APPLE__)
@@ -701,6 +706,46 @@ void PollRebind(bool overControl, bool clear = false) {
             }
         }
     }
+}
+
+// Any key, mouse button, controller button, trigger or stick (past half) held down, on any controller.
+bool AnyInputHeld() {
+    int count = 0;
+    const bool* keys = SDL_GetKeyboardState(&count);
+    for (int i = 1; i < count; ++i)
+        if (keys[i]) return true;
+    if (SDL_GetMouseState(nullptr, nullptr) != 0) return true;
+    for (u32 i = 0; i < 8; ++i) {
+        SDL_Gamepad* pad = PADGetSDLGamepadForIndex(i);
+        if (pad == nullptr) continue;
+        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b)
+            if (SDL_GetGamepadButton(pad, static_cast<SDL_GamepadButton>(b))) return true;
+        for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a)
+            if (std::abs(static_cast<int>(SDL_GetGamepadAxis(pad, static_cast<SDL_GamepadAxis>(a)))) >= 16384) return true;
+    }
+    return false;
+}
+
+// A capture just ended (bound, cleared, cancelled or timed out): the menus take no input until everything is let go
+// and stays let go for a moment, so the key or button just bound is not also a press in the menu (a D-pad bound was a
+// step down the list, an A bound started the next capture). A tap shorter than a frame still reaches ImGui a frame or
+// two later, hence the moment. An input that never reads as let go (a stuck key, a drifting stick) holds the menu for
+// a few seconds at most.
+bool RebindSettling() {
+    static bool settling = false;
+    static double releasedAt = -1.0, endedAt = 0.0;
+    const double now = ImGui::GetTime();
+    if (g_rebind.active) {
+        settling = true;
+        releasedAt = -1.0;
+        endedAt = now;
+        return true;
+    }
+    if (!settling) return false;
+    if (AnyInputHeld()) releasedAt = -1.0;
+    else if (releasedAt < 0.0) releasedAt = now;
+    if ((releasedAt >= 0.0 && now - releasedAt >= 0.12) || now - endedAt >= 2.5) settling = false;
+    return settling;
 }
 
 void DrawRebindPrompt() {
@@ -2395,7 +2440,10 @@ void HandleEvents(const AuroraEvent* events) noexcept {
         // Escape opens the options menu, as a PC game's Escape does (Sarah's board, card 797); open, it is the menu's
         // Back (MK::ReadNav), which closes it from the tabs. It closes the quit prompt and a controller's mapping wizard
         // first, and stays the game's when a player has bound it to a button.
-        if (!g_rebind.active && IsToggleKey(ev->sdl, SDL_SCANCODE_ESCAPE)) {
+        // Android: the system Back button or gesture (SDL's AC_BACK; SDL_HINT_ANDROID_TRAP_BACK_BUTTON keeps it from
+        // closing the activity) is Escape: a phone has no Escape or F10, so Back is how the menu opens without a
+        // controller.
+        if (!g_rebind.active && (IsToggleKey(ev->sdl, SDL_SCANCODE_ESCAPE) || IsToggleKey(ev->sdl, SDL_SCANCODE_AC_BACK))) {
             if (g_exitPromptOpen) {
                 g_exitPromptOpen = false;
             } else if (!g_topBarVisible && !wizardWasActive && !OnlineMenu::IsOpen() && !StartupScreenVisible() &&

@@ -378,8 +378,23 @@ void (*MatchingVariant(uint32_t address, bool* cacheable = nullptr))(CpuContext*
                         RT_LOGF(RT_TAG_MOD, "[mods] function 0x%08X runs its code variant (translated as patched)\n",
                                 address);
                     } else {
-                        RT_LOGF(RT_TAG_MOD, "[mods] function 0x%08X differs from its code variant: interpreted\n",
-                                address);
+                        // The first word that differs (what changed the code after the spec's dump).
+                        uint32_t at = 0, want = 0, have = 0;
+                        const MkwCodeVariant& variant = g_mkwCodeVariants[v];
+                        for (uint32_t g = variant.firstGuard; g < variant.firstGuard + variant.guardCount && !at; ++g) {
+                            const uint32_t start = g_mkwCodeVariantGuards[g * 3], words = g_mkwCodeVariantGuards[g * 3 + 1];
+                            const uint32_t* expected = g_mkwCodeVariantWords + g_mkwCodeVariantGuards[g * 3 + 2];
+                            for (uint32_t k = 0; k < words && Memory::Contains(start, words * 4); ++k) {
+                                if (Memory::Read32(start + k * 4) != expected[k]) {
+                                    at = start + k * 4, want = expected[k], have = Memory::Read32(at);
+                                    break;
+                                }
+                            }
+                        }
+                        RT_LOGF(RT_TAG_MOD,
+                                "[mods] function 0x%08X differs from its code variant: interpreted (first at 0x%08X: "
+                                "variant %08X, memory %08X)\n",
+                                address, at, want, have);
                     }
                 }
             }

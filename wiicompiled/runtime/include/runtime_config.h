@@ -34,6 +34,7 @@ struct RuntimeUserConfig {
     std::optional<uint32_t> windowHeight;
     std::optional<float> resolutionMultiplier;
     std::optional<std::string> graphicsApi;
+    std::optional<std::string> gpuDriver;  // [video] gpu_driver: "system" or "turnip" (Android on Adreno: Mesa Turnip)
     std::optional<std::string> displayMode;
     std::optional<uint32_t> frameInterpolationFps;
     std::optional<std::string> frameInterpolationMode;  // [video] frame_interpolation_mode: predict | interpolate
@@ -100,6 +101,7 @@ struct RuntimeUserConfig {
     // "dpad_up,left_shoulder") as values; pressing either bound button counts.
     std::array<std::optional<std::string>, 12> controllerButtons;
     std::optional<bool> rumbleEnabled;
+    std::optional<std::string> controlDevice;  // [controller] control_device: "touch" or "controller" (Android)
     std::optional<int32_t> muteHotkey;
     std::map<std::string, std::string> controllerExpressions;
     // NSMBW: [keyboard] action = "comma-separated SDL scancode names" (keybinds.h).
@@ -405,6 +407,7 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     }
 
     config.rumbleEnabled = FindConfigValue<bool>(document, "controller", "rumble");
+    config.controlDevice = FindConfigValue<std::string>(document, "controller", "control_device");
     if (auto value = FindConfigInt(document, "audio", "mute_key")) {
         config.muteHotkey = *value;
     }
@@ -443,6 +446,10 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     }
     if (auto value = FindConfigInt(document, "video", "gpu_compat"); value && *value >= 0 && *value <= 2) {
         config.gpuCompat = *value;
+    }
+    if (auto value = FindConfigValue<std::string>(document, "video", "gpu_driver");
+        value && (*value == "system" || *value == "turnip")) {
+        config.gpuDriver = *value;
     }
     config.windowPosX = FindConfigInt(document, "video", "window_x");
     config.windowPosY = FindConfigInt(document, "video", "window_y");
@@ -917,6 +924,16 @@ inline bool SetRumbleEnabled(bool value) {
     return WriteSetting("controller", "rumble", value ? "true" : "false");
 }
 
+// Android: what plays port 1, the on-screen touch controls ("touch", the default) or a controller ("controller").
+inline bool TouchControlsSelected() {
+    return Get().controlDevice.value_or("touch") != "controller";
+}
+
+inline bool SetTouchControlsSelected(bool touch) {
+    Mutable().controlDevice = touch ? "touch" : "controller";
+    return WriteSetting("controller", "control_device", FormatString(touch ? "touch" : "controller"));
+}
+
 inline int32_t MuteHotkey(int32_t fallback) {
     return Get().muteHotkey.value_or(fallback);
 }
@@ -1018,6 +1035,16 @@ inline int32_t GpuCompat() {
 inline bool SetGpuCompat(int32_t value) {
     Mutable().gpuCompat = value;
     return WriteSetting("video", "gpu_compat", std::to_string(value));
+}
+
+// The Vulkan driver on Android: "system" (the phone's), or "turnip" (Mesa's Turnip for Adreno GPUs, bundled in the APK).
+inline std::string GpuDriver() {
+    return Get().gpuDriver.value_or("system");
+}
+
+inline bool SetGpuDriver(const std::string& value) {
+    Mutable().gpuDriver = value;
+    return WriteSetting("video", "gpu_driver", FormatString(value));
 }
 
 inline bool SetAspectMode(int32_t value) {

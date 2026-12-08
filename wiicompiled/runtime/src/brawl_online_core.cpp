@@ -13,6 +13,7 @@
 #include "det_clock.h"
 #include "display_settings.h"
 #include "frame_input.h"
+#include "g3d_native.h"
 #include "guest_code_patch.h"
 #include "gx_guest_write.h"
 #include "hle_stubs.h"
@@ -170,18 +171,37 @@ void SnapshotRestore(int key) {
     // replays deferred draws from resource display lists, vertex and matrix arrays in guest memory (g3d_native.cpp,
     // G3D_NATIVE_ASYNC=2), and only a GX sync orders those reads before the memory is reused. Without one, a rollback
     // every frame (the rollback benchmark's sync test) had the worker walk display lists of garbage length.
+    // BRAWL_SNAPSHOT_TIMING=1: every 600 loads, how long a load spent in each step (stderr).
+    static const bool timing = std::getenv("BRAWL_SNAPSHOT_TIMING") != nullptr;
+    using TimingClock = std::chrono::steady_clock;
+    const auto t0 = timing ? TimingClock::now() : TimingClock::time_point{};
     // The store's own part of the restore goes first, while the GX thread may still be busy.
     s.store->PrepareRestore(key, s.anchor);
     aurora_gx_sync();
+    const auto t1 = timing ? TimingClock::now() : TimingClock::time_point{};
     BrawlDirtyMemory::MarksRestoring(s.markSequences.at(key));
     // the code caches compare what the restore wrote once it is done, also when it throws (MarksRestoring's contract)
     struct RestoreWritten {
         ~RestoreWritten() { BrawlDirtyMemory::MarksRestoreWritten(); }
     } restoreWritten;
     const auto& dirty = s.watch->Capture(s.total, s.store->Jobs());
+    const auto t2 = timing ? TimingClock::now() : TimingClock::time_point{};
     auto read = [cursor = size_t{0}](size_t offset, uint8_t* out, size_t n) mutable { s_snap.Transfer<false>(cursor, offset, out, n); };
     auto write = [cursor = size_t{0}](size_t offset, const uint8_t* in, size_t n) mutable { s_snap.Transfer<true>(cursor, offset, const_cast<uint8_t*>(in), n); };
     s.store->Restore(key, s.anchor, dirty, read, write);
+    if (timing) {
+        static double sync = 0, capture = 0, restore = 0;
+        static unsigned loads = 0;
+        const auto t3 = TimingClock::now();
+        const auto ms = [](TimingClock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+        sync += ms(t1 - t0), capture += ms(t2 - t1), restore += ms(t3 - t2);
+        if (++loads == 600) {
+            std::fprintf(stderr, "[snapshot] 600 loads avg: prepare + gx sync %.3f ms, dirty capture %.3f ms, restore %.3f ms\n",
+                         sync / loads, capture / loads, restore / loads);
+            sync = capture = restore = 0;
+            loads = 0;
+        }
+    }
     GxGuestWrite::BumpRestoredPages();  // what the restore rewrote, for the GX caches (gx_guest_write.h)
     // Capture consumed the marks; the direct restore copies do not set new ones.
     s.anchor = key;
@@ -220,6 +240,7 @@ void DumpGuestCpu() {
 }
 
 uint64_t TimeBase() { return DetClock::Now(); }
+static bool s_lightActive = false;  // SetResimulating's light batch is running
 void SetResimulating(bool active) {
     static bool s_active = false;
     if (s_active && !active) VI_HLE_NoteRollback();
@@ -228,6 +249,23 @@ void SetResimulating(bool active) {
     // Keep rerun frame boundaries/readbacks, but do not display their stale images.
     // The harness rollback path uses the same VI suppression.
     VI_HLE_SetPresentSuppressed(active);
+    // Light re-runs (Android's default; BRAWL_RESIM_LIGHT=1/0 sets it anywhere): no re-run draws its models
+    // (g3dn::SetDrawSuppressed: the model draw's guest-visible work runs, so the state is a full draw's; about half a
+    // re-run frame's cost on a phone), and the frame after the batch shows the last real frame's picture instead of the
+    // batch's last re-run's (VI_HLE_BeginLightResim): a rollback's correction shows one frame later.
+    static const bool light = [] {
+        const char* env = std::getenv("BRAWL_RESIM_LIGHT");
+#if defined(__ANDROID__)
+        return !(env && std::strcmp(env, "0") == 0);
+#else
+        return env && std::strcmp(env, "1") == 0;
+#endif
+    }();
+    if (light) {
+        if (active && !s_lightActive) VI_HLE_BeginLightResim();
+        s_lightActive = active;
+        g3dn::SetDrawSuppressed(active);
+    }
 }
 void ResetPacing() { DetClock::ResetPacing(); }
 void SetSpeed(double factor) { DetClock::SetSpeed(factor); }

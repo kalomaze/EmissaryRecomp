@@ -156,15 +156,21 @@ bool MapSharedViews(uint64_t size, const View* views, int count, std::string* er
     // POSIX hosts without memfd_create (macOS): a POSIX shared memory object, unlinked at once, as Dolphin's
     // MemArenaUnix backs its views. A file would do too, but its pages are the disk's: paged out to the file under memory
     // pressure, and a SIGBUS when the disk is too full to give them blocks. A temporary file only if shm_open fails.
+#if defined(__ANDROID__)
+    // Bionic has no shm_open (Android always has memfd_create: only the tests' MKW_LEAN_WINDOW_NO_MEMFD gets here).
+    int fd = -1;
+    const char* const fallbackTmp = "/data/local/tmp";
+#else
     static std::atomic<unsigned> s_objects{0};
     char name[32];  // macOS allows 31 characters
     std::snprintf(name, sizeof(name), "/lean-%d-%u", static_cast<int>(getpid()), s_objects.fetch_add(1));
     int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
-    if (fd >= 0) {
-        shm_unlink(name);
-    } else {
+    if (fd >= 0) shm_unlink(name);
+    const char* const fallbackTmp = "/tmp";
+#endif
+    if (fd < 0) {
         const char* const tmp = std::getenv("TMPDIR");
-        std::string path = std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp") + "/lean-guest-memory-XXXXXX";
+        std::string path = std::string(tmp != nullptr && *tmp != '\0' ? tmp : fallbackTmp) + "/lean-guest-memory-XXXXXX";
         fd = mkstemp(path.data());
         if (fd < 0) return fail("shm_open and mkstemp", fd);
         unlink(path.c_str());

@@ -10,6 +10,19 @@
 
 namespace {
 int g_failures = 0;
+// The views alias one object, which C++ does not know: the compiler may take window + 0 and window + 0x02000000 for
+// different memory and fold a read through one after a store through the other (clang -O3 for arm64 does). Every
+// access through a view is volatile.
+uint8_t Peek(const uint8_t* p) { return *static_cast<const volatile uint8_t*>(p); }
+void Poke(uint8_t* p, uint8_t v) { *static_cast<volatile uint8_t*>(p) = v; }
+uint32_t Peek32(const uint8_t* p) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) v |= uint32_t(Peek(p + i)) << (8 * i);
+    return v;
+}
+void Poke32(uint8_t* p, uint32_t v) {
+    for (int i = 0; i < 4; ++i) Poke(p + i, uint8_t(v >> (8 * i)));
+}
 void Check(bool ok, const char* what) {
     if (!ok) {
         std::fprintf(stderr, "FAIL: %s\n", what);
@@ -41,30 +54,29 @@ int main() {
     // Fresh views read zero.
     bool zero = true;
     for (int i = 0; i < 4; ++i)
-        zero = zero && data[i][0] == 0 && data[i][kMem1 - 1] == 0 && marks[i][0] == 0 && marks[i][kMarks - 1] == 0;
+        zero = zero && Peek(data[i]) == 0 && Peek(data[i] + kMem1 - 1) == 0 && Peek(marks[i]) == 0 &&
+               Peek(marks[i] + kMarks - 1) == 0;
     Check(zero, "shared views read zero");
 
     // The address Brawl reads through a mirror (0x8348B5C8: MEM1 0x0148B5C8), written through MEM1 (0x8148B5C8).
     const uint64_t at = 0x0148B5C8u;
     const uint32_t value = 0xDEADBEEFu;
-    std::memcpy(data[0] + at, &value, 4);
-    for (int i = 1; i < 4; ++i) {
-        uint32_t read = 0;
-        std::memcpy(&read, data[i] + at, 4);
-        Check(read == value, "a MEM1 store reads back through each mirror");
-    }
+    Poke32(data[0] + at, value);
+    for (int i = 1; i < 4; ++i) Check(Peek32(data[i] + at) == value, "a MEM1 store reads back through each mirror");
     // A store through a mirror reaches MEM1 and the other mirrors, its mark too.
-    data[3][0x10] = 0x77;
-    marks[3][0x10 >> 6] = 1;
-    Check(data[0][0x10] == 0x77 && data[1][0x10] == 0x77 && data[2][0x10] == 0x77, "a mirror store reaches MEM1");
-    Check(marks[0][0] == 1 && marks[1][0] == 1 && marks[2][0] == 1, "a mirror's mark is MEM1's mark");
+    Poke(data[3] + 0x10, 0x77);
+    Poke(marks[3] + (0x10 >> 6), 1);
+    Check(Peek(data[0] + 0x10) == 0x77 && Peek(data[1] + 0x10) == 0x77 && Peek(data[2] + 0x10) == 0x77,
+          "a mirror store reaches MEM1");
+    Check(Peek(marks[0]) == 1 && Peek(marks[1]) == 1 && Peek(marks[2]) == 1, "a mirror's mark is MEM1's mark");
     // The last bytes of each view, and private memory unaffected.
-    data[1][kMem1 - 1] = 0x42;
-    Check(data[0][kMem1 - 1] == 0x42, "the last byte aliases");
-    mem2[0] = 0x11;
-    Check(data[0][0] == 0 && mem2[0] == 0x11, "private memory is separate");
-    window[kDirty + kMarks] = 1;  // a pair mark's spill byte past MEM1's slice: private, next to the shared slice
-    Check(marks[0][kMarks - 1] == 0 && marks[2][kMarks - 1] == 0, "the spill byte is not part of the shared marks");
+    Poke(data[1] + kMem1 - 1, 0x42);
+    Check(Peek(data[0] + kMem1 - 1) == 0x42, "the last byte aliases");
+    Poke(mem2, 0x11);
+    Check(Peek(data[0]) == 0 && Peek(mem2) == 0x11, "private memory is separate");
+    Poke(window + kDirty + kMarks, 1);  // a pair mark's spill byte past MEM1's slice: private, next to the shared slice
+    Check(Peek(marks[0] + kMarks - 1) == 0 && Peek(marks[2] + kMarks - 1) == 0,
+          "the spill byte is not part of the shared marks");
 
     // Views of parts of one object (the aliased view's tail): a second reservation, a 128 KiB object shown whole at 0 and
     // 0x40000, and its first 64 KiB at 0x80000.

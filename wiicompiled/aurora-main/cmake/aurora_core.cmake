@@ -38,3 +38,13 @@ if (AURORA_ENABLE_GX)
         target_compile_definitions(aurora_core PRIVATE AURORA_GPU_D3D12_SHADERS)
     endif ()
 endif ()
+
+# Android: libadrenotools can load a custom Vulkan driver (Mesa Turnip) on Adreno GPUs in place of the system one,
+# chosen at run time (AURORA_VULKAN_DRIVER, see gpu.cpp). Its hook libraries are separate .so files.
+if (ANDROID AND AURORA_ENABLE_GX AND CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a"
+    AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/../extern/libadrenotools/CMakeLists.txt")
+    add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../extern/libadrenotools" "${CMAKE_BINARY_DIR}/adrenotools")
+    target_link_libraries(aurora_core PRIVATE adrenotools)
+    target_compile_definitions(aurora_core PRIVATE AURORA_ADRENOTOOLS)
+    add_dependencies(aurora_core main_hook file_redirect_hook gsl_alloc_hook)
+endif ()

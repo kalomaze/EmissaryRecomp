@@ -131,7 +131,15 @@ const char* Prefix() {
 thread_local Table* t_table = nullptr;
 thread_local Entry* t_running = nullptr;
 thread_local uint64_t t_since = 0;
+#if defined(__aarch64__)
+inline uint64_t Ticks() {  // the virtual counter (a fixed rate, as rdtsc's invariant TSC)
+    uint64_t v;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
+#else
 inline uint64_t Ticks() { return __builtin_ia32_rdtsc(); }
+#endif
 Table* MyTable() {
     if (t_table == nullptr) {
         t_table = new Table;

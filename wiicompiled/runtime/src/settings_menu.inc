@@ -69,12 +69,14 @@ void OpenFolder(const std::filesystem::path& folder) {
 void GraphicsRows(std::vector<MenuRow>& rows) {
     static constexpr const char* kModes[] = {"WINDOW", "BORDERLESS", "FULLSCREEN"};
     g_displayMode = static_cast<int>(aurora_get_display_mode());
+#if !defined(__ANDROID__)  // a phone's game is always the whole screen: no window to switch to
     rows.push_back({"Display", kModes[std::clamp(g_displayMode, 0, 2)], "F11 also switches between a window and fullscreen.",
                     [](int step) {
                         aurora_set_display_mode(static_cast<AuroraDisplayMode>(Cycle(g_displayMode, step, 3)));
                         g_displayMode = static_cast<int>(aurora_get_display_mode());
                         RuntimeConfigFile::SetDisplayMode(std::string(kDisplayModeConfigNames[static_cast<size_t>(g_displayMode)]));
                     }});
+#endif
     QualityRow(rows);
     int res = 0;
     for (size_t i = 0; i < kResolutions.size(); ++i) if (std::fabs(kResolutions[i].scale - g_resolutionScale) < 0.001f) res = static_cast<int>(i);
@@ -163,6 +165,28 @@ void GraphicsRows(std::vector<MenuRow>& rows) {
                         RuntimeConfigFile::SetGpuCompat(Cycle(compat, step, 3));
                         g_menu.restartNeeded = true;
                     }});
+#if defined(__ANDROID__)
+    // Only builds that carry Turnip (arm64) offer it, and only on Qualcomm Adreno GPUs (the only ones it drives), unless
+    // it is already chosen, so it can always be switched back.
+    {
+        std::error_code turnipError;
+        const auto runtimeDirectory = RuntimeConfigFile::ExecutableDirectory();
+        std::string gpuName = GraphicsInfo::Name();
+        std::transform(gpuName.begin(), gpuName.end(), gpuName.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const bool turnipChosen = RuntimeConfigFile::GpuDriver() == "turnip";
+        if (runtimeDirectory && (turnipChosen || gpuName.find("adreno") != std::string::npos) &&
+            std::filesystem::exists(*runtimeDirectory / "gpu_drivers" / "turnip" / "libvulkan_turnip.so", turnipError)) {
+            const bool turnip = turnipChosen;
+            rows.push_back({"GPU driver", turnip ? "TURNIP (MESA)" : "SYSTEM",
+                            "Snapdragon (Adreno) phones only. Turnip, Mesa's open-source driver, can draw what the "
+                            "phone's own driver gets wrong (such as missing character icons). Takes effect after a restart.",
+                            [turnip](int) {
+                                RuntimeConfigFile::SetGpuDriver(turnip ? "system" : "turnip");
+                                g_menu.restartNeeded = true;
+                            }});
+        }
+    }
+#endif
     rows.push_back({"HD texture packs", "OPEN FOLDER", "Put a pack's RSBE01 folder (Dolphin's layout) in here, then restart.",
                     [](int step) { if (step == 0) OpenFolder(RuntimeConfigFile::ApplicationDataDirectory() / "texture_replacements"); }});
 }
@@ -211,6 +235,16 @@ void ControlsRows(std::vector<MenuRow>& rows) {
     // Brawl Online, a port Dolphin's Controllers settings play: their device ("DInput/0/Keyboard Mouse").
     const bool dolphinPort = BrawlOnlineCore::DolphinControlsActive() && BrawlOnlineCore::DolphinControlsSiDevice(static_cast<int>(port)) == 6;
     if (dolphinPort) playerHint = "Controller on this port: " + BrawlOnlineCore::DolphinControlsDevice(static_cast<int>(port)) + ".";
+#endif
+#if defined(__ANDROID__)
+    // A phone: the on-screen GameCube controller (TouchControls.java, touch_pad.cpp) or a real one plays player 1.
+    {
+        const bool touch = TouchPad::IsSelected();
+        rows.push_back({"Control device", touch ? "TOUCH" : "CONTROLLER",
+                        touch ? "The on-screen controller plays player 1. Choose Controller to play with a pad and hide it."
+                              : "A connected controller plays. Choose Touch for the on-screen controller.",
+                        [touch](int) { TouchPad::SetSelected(!touch); }});
+    }
 #endif
     rows.push_back({"Player", "PLAYER " + std::to_string(port + 1), playerHint,
                     [](int step) { g_controllerPort = Cycle(g_controllerPort, step, PAD_MAX_CONTROLLERS); }});
@@ -786,7 +820,12 @@ void FooterDraw(const MK::Canvas& c) {
     const bool pad = MK::LastInputController();
     const Prompt controller[] = {{0, "A", 0x1FA88AFFu, "choose"}, {1, "<>", 0x4A5272FFu, "change"},
                                  {0, "B", 0xD8392BFFu, "back"}, {1, "START", 0x6A7090FFu, "close"}};
+#if defined(__ANDROID__)
+    // A phone: touch and the system Back (settings_overlay.cpp HandleEvents), not a keyboard's keys.
+    const Prompt keyboard[] = {{2, "TAP", 0, "choose"}, {2, "<>", 0, "change"}, {2, "BACK", 0, "back"}, {2, "RESUME", 0, "close"}};
+#else
     const Prompt keyboard[] = {{2, "ENTER", 0, "choose"}, {2, "<>", 0, "change"}, {2, "ESC", 0, "back"}, {2, "F10", 0, "close"}};
+#endif
     const Prompt* list = pad ? controller : keyboard;
     constexpr float kWordSize = 15, kGap = 7, kSpace = 30;
     float total = 0;
@@ -978,17 +1017,22 @@ void DrawOptionsMenu() {
         // The game stays visible behind a dark veil, as in its own pause menu.
         c.list->AddRectFilledMultiColor(vp->Pos, ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y), IM_COL32(10, 12, 26, 228),
                                         IM_COL32(10, 12, 26, 228), IM_COL32(34, 12, 8, 238), IM_COL32(34, 12, 8, 238));
-        const bool capturing = g_rebind.active;
-        MK::Nav nav = capturing ? MK::Nav{} : MK::ReadNav();
+        // While a binding waits for its input, and until that input is let go, the menu takes none: the controller is
+        // still read, so a button held through the capture is not a fresh press when it ends.
+        const bool capturing = RebindSettling();
+        MK::Nav nav = MK::ReadNav();
+        if (capturing) nav = {};
         // Escape opens the menu as it goes down (HandleEvents): that press, and its repeats, are not also Back. ImGui
         // may take the press a frame or two later (its input queue), so it counts as done once ImGui saw it go down
         // and up again (or never saw it within half a second).
+        // Android's Back comes as both Escape and AppBack (SDL's AC_BACK), one after the other: the second is that same
+        // press, not Back in the menu (it closed the menu as it opened, in a watched game).
         if (g_menu.escapeHeld) {
-            const bool down = ImGui::IsKeyDown(ImGuiKey_Escape);
+            const bool down = ImGui::IsKeyDown(ImGuiKey_Escape) || ImGui::IsKeyDown(ImGuiKey_AppBack);
             if (down) g_menu.escapeSeenDown = true;
             if ((g_menu.escapeSeenDown && !down) || (!g_menu.escapeSeenDown && ImGui::GetTime() - g_menu.escapeAt > 0.5)) {
                 g_menu.escapeHeld = false;
-            } else if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            } else if (ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_AppBack)) {
                 nav.back = false;
             }
         }
@@ -1030,7 +1074,8 @@ void DrawOptionsMenu() {
             const uint32_t color = i == kTabQuit ? MK::kPlayer[0] : i == g_menu.tab ? 0x3A4670FFu : 0x232A42FFu;
             const std::string label = i == kTabQuit && g_menu.quitArmed ? "QUIT? PRESS AGAIN" : kTabNames[i];
             int focus = tabFocus;
-            if (MK::Button(c, i, focus, false, kTabX0, y - half, kTabX1, y + half, label, color, true, 21.0f)) {
+            // A mouse button being bound is not also a click on a tab.
+            if (MK::Button(c, i, focus, false, kTabX0, y - half, kTabX1, y + half, label, color, true, 21.0f) && !capturing) {
                 g_menu.tab = i;
                 g_menu.inRows = i != kTabResume && i != kTabOnline && i != kTabQuit;
                 g_menu.row = 0;

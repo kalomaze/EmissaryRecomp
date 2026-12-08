@@ -342,7 +342,8 @@ void HandleSdlEvent(const SDL_Event& event) {
         StopWizard();
         return;
     }
-    if (event.type == SDL_EVENT_KEY_DOWN && event.key.scancode == SDL_SCANCODE_ESCAPE) {
+    if (event.type == SDL_EVENT_KEY_DOWN &&
+        (event.key.scancode == SDL_SCANCODE_ESCAPE || event.key.scancode == SDL_SCANCODE_AC_BACK)) {  // AC_BACK: Android's Back
         StopWizard();
         return;
     }
