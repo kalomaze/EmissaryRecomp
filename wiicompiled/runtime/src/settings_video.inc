@@ -158,7 +158,7 @@ void QualityRow(std::vector<MenuRow>& rows) {
                     }});
 }
 
-void AntiAliasingRows(std::vector<MenuRow>& rows) {
+void AntiAliasingRow(std::vector<MenuRow>& rows) {
     static constexpr const char* kMsaaNames[] = {"OFF", "2X MSAA", "4X MSAA", "8X MSAA"};
     int msaa = 0;
     for (size_t i = 0; i < kMsaaChoices.size(); ++i) if (kMsaaChoices[i] == g_msaa) msaa = static_cast<int>(i);
@@ -166,6 +166,9 @@ void AntiAliasingRows(std::vector<MenuRow>& rows) {
                     "Reduces the amount of aliasing caused by rasterizing 3D graphics, resulting in smoother edges on "
                     "objects. Increases GPU load.",
                     [msaa](int step) { SetMsaa(kMsaaChoices[static_cast<size_t>(Cycle(msaa, step, static_cast<int>(kMsaaChoices.size())))]); }});
+}
+
+void AnisotropyRow(std::vector<MenuRow>& rows) {
     static constexpr const char* kAnisotropyNames[] = {"1X", "2X", "4X", "8X", "16X"};
     int aniso = 0;
     for (size_t i = 0; i < kAnisotropyChoices.size(); ++i) if (kAnisotropyChoices[i] == g_anisotropy) aniso = static_cast<int>(i);
@@ -196,10 +199,12 @@ void VSyncRow(std::vector<MenuRow>& rows) {
                     }});
 }
 
-void PictureRows(std::vector<MenuRow>& rows) {
+// The CRT filter and, in Locals Mode, its Crowd Volume: on the Graphics tab between anti-aliasing and anisotropic
+// filtering.
+void CrtRows(std::vector<MenuRow>& rows) {
     // The CRT filter: off, a consumer TV on the Wii's AV cable (what the game was made to be seen on), a studio monitor
     // on component, or Locals Mode (the TV in a room at a local, a crowd behind; locals_mode.h), which has a volume of
-    // its own. Sharpening does nothing under any of them, so its row is left out while one is on.
+    // its own. Sharpening does nothing under any of them, so PictureRows leaves its row out while one is on.
     static constexpr const char* kCrtNames[] = {"OFF", "TV", "PVM", "LOCALS MODE"};
     const int crt = static_cast<int>(g_crt <= 3 ? g_crt : 0);
     rows.push_back({"CRT filter", kCrtNames[crt],
@@ -222,6 +227,9 @@ void PictureRows(std::vector<MenuRow>& rows) {
                             if (letGo) RuntimeConfigFile::SetCrowdVolume(g_crowdVolumePercent / 100.0f);
                         }});
     }
+}
+
+void PictureRows(std::vector<MenuRow>& rows) {
     if (g_crt != 0) {
         PictureAdjustRows(rows);
         return;

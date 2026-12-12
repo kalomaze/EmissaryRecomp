@@ -126,7 +126,9 @@ void GraphicsRows(std::vector<MenuRow>& rows) {
                     restart ? "Switching between 4:3 and widescreen takes effect after a restart."
                             : "Fill Window uses the whole screen, ultrawide included (up to 32:9): more of the stage to the sides, the HUD kept in the middle 16:9, never stretched.",
                     [aspect](int step) { SetAspectMode(kAspects[static_cast<size_t>(Cycle(aspect, step, static_cast<int>(kAspects.size())))].mode); }});
-    AntiAliasingRows(rows);
+    AntiAliasingRow(rows);
+    CrtRows(rows);
+    AnisotropyRow(rows);
     const bool bloom = (g_disabledPostProcessingPaths & 0x10u) == 0;
     rows.push_back({"Bloom", OnOff(bloom), "The glow around bright light. Applies from the next scene.", [bloom](int) {
                         g_disabledPostProcessingPaths = bloom ? (g_disabledPostProcessingPaths | 0x10u) : (g_disabledPostProcessingPaths & ~0x10u);
