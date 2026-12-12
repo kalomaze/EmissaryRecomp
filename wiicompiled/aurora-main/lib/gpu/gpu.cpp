@@ -1242,7 +1242,7 @@ static void create_copy_pipeline() {
   // UVs all move together. The room gets the light a white screen throws on it times the picture's mean colour; on
   // the glass, the picture as the TV filter's consumer set shows it (the AV cable's bandwidth, the beam, no phosphor
   // mask: the screen is a few hundred pixels tall here, a mask would only beat against them), with a little
-  // halation, added to the glass's own reflections. Film grain last, a trace.
+  // halation (an even glow of the picture's mean), added to the glass's own reflections. Film grain last, a trace.
   shader::Interface localsFs{
       .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
       .uniforms = {{"locals", "vec4 h0; vec4 h1; vec4 h2; vec4 pic; vec4 look; vec4 src; vec4 adjust;"}},
@@ -1261,15 +1261,17 @@ float srgb_encode(float c) { return sel(1.055 * pow(max(c, 0.0031308), 1.0 / 2.4
   // The glass's reflections as rendered (a dark tube) veil a lit picture more than a camera sees them: half.
   vec3 col = room.rgb * (1.0 - 0.3 * room.a);
   vec2 texel = locals.src.xy;
-  if (max(spill.r, max(spill.g, spill.b)) > 0.0002) {
-    vec3 mean = vec3(0.0);
+  // The picture's mean colour (linear, 12 taps): the light it throws on the room, and its glow inside the glass.
+  vec3 mean = vec3(0.0);
+  if (max(spill.r, max(spill.g, spill.b)) > 0.0002 || room.a > 0.002) {
     for (int i = 0; i < 4; i++) {
       for (int j = 0; j < 3; j++) {
         vec3 g = SAMPLE_LEVEL(efb_texture, vec2((float(i) + 0.5) * 0.25, (float(j) + 0.5) / 3.0), 0.0).rgb;
         mean = mean + g * g;
       }
     }
-    col = col + spill * (1.0 - room.a) * mean * (locals.look.x / 12.0);  // the room, not the glass that lights it
+    mean = mean / 12.0;
+    col = col + spill * (1.0 - room.a) * mean * locals.look.x;  // the room, not the glass that lights it
   }
   if (room.a > 0.002) {
     float lines = locals.pic.z;
@@ -1317,13 +1319,9 @@ float srgb_encode(float c) { return sel(1.055 * pow(max(c, 0.0031308), 1.0 / 2.4
       vec3 sigma = mix(vec3(sMin), vec3(sMax), sqrt(lin));
       light = light + lin * exp2(vec3(-0.7213 * d * d) / (sigma * sigma)) / (sigma * 2.5066);
     }
-    vec3 halo = vec3(0.0);
-    for (int i = 0; i < 4; i++) {
-      vec2 o = vec2(sel(-1.0, 1.0, i == 1 || i == 3), sel(-1.0, 1.0, i >= 2)) * vec2(0.018, 0.024);
-      vec3 h = SAMPLE_LEVEL(efb_texture, clamp(uv + o, vec2(0.0), vec2(1.0)), 0.0).rgb;
-      halo = halo + h * h;
-    }
-    col = col + room.a * inside * (light + halo * 0.012) * locals.look.y;
+    // Halation: the light the glass scatters, as an even glow of the picture's mean (point taps around the pixel
+    // would draw faint copies of the picture on a dark screen).
+    col = col + room.a * inside * (light + mean * 0.048) * locals.look.y;
   }
   vec2 p = floor(frag_pos.xy) + vec2(locals.look.w * 5.588238, locals.look.w * 3.123451);
   float n = fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
