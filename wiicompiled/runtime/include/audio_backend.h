@@ -26,6 +26,8 @@ public:
     // Applied to the final host output, covering both AX and direct AI DMA.
     void SetMasterVolume(float volume);
     void SetMuted(bool muted);
+    // The master volume, 0 while muted: what other sounds of the program's own (Locals Mode's crowd) play under.
+    float OutputGain() const;
 
     // Since the start: blocks offered, those dropped because the output queue was full (trims included), and what was
     // queued ahead of each offered block (the output's latency then), for the session's logs. The times the device

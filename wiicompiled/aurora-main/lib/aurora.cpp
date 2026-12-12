@@ -1610,6 +1610,8 @@ void encode_presentation_snapshot(gpu::Encoder& encoder, const gpu::PresentSourc
   if (window::get_present_aspect_ratio(presentAspect)) {
     viewport = gpu::calculate_present_viewport_for_aspect(target.width, target.height, presentAspect);
   }
+  // Locals Mode draws the whole target (the room around the TV); its scene uploads before any render pass.
+  const bool locals = gpu::prepare_locals(encoder);
   if (includeImGui) {
     // The ImGui backend uploads its vertex data in a copy pass of its own, before the render pass.
     encoder.end_copy_pass();
@@ -1624,9 +1626,18 @@ void encode_presentation_snapshot(gpu::Encoder& encoder, const gpu::PresentSourc
   SDL_GPURenderPass* pass = encoder.begin_render_pass(&colorTarget, 1, nullptr);
   const SDL_GPUViewport gameViewport{viewport.left, viewport.top, viewport.width, viewport.height,
                                      viewport.znear, viewport.zfar};
-  SDL_SetGPUViewport(pass, &gameViewport);
-  gpu::draw_present_picture(encoder.cmd(), pass, presentSource.texture, presentSource.sampler, viewport.width,
-                            viewport.height);
+  if (locals) {
+    const SDL_GPUViewport fullViewport{0.f, 0.f, static_cast<float>(target.width), static_cast<float>(target.height),
+                                       0.f, 1.f};
+    SDL_SetGPUViewport(pass, &fullViewport);
+    gpu::draw_locals(encoder.cmd(), pass, presentSource.texture, presentSource.sampler,
+                     static_cast<float>(target.width), static_cast<float>(target.height),
+                     viewport.height > 0.f ? viewport.width / viewport.height : 0.f);
+  } else {
+    SDL_SetGPUViewport(pass, &gameViewport);
+    gpu::draw_present_picture(encoder.cmd(), pass, presentSource.texture, presentSource.sampler, viewport.width,
+                              viewport.height);
+  }
   if (includeImGui) {
     const SDL_GPUViewport fullViewport{0.f, 0.f, static_cast<float>(target.width), static_cast<float>(target.height),
                                        0.f, 1.f};
@@ -2704,8 +2715,14 @@ void aurora_set_picture_adjustments(float sharpening, float brightness, float co
 }
 void aurora_set_crt_filter(uint32_t mode) {
   aurora::gpu::PictureAdjust adjust = aurora::gpu::picture_adjust();
-  adjust.crt = mode <= 2 ? mode : 0;
+  adjust.crt = mode <= 3 ? mode : 0;
   aurora::gpu::set_picture_adjust(adjust);
+}
+void aurora_set_locals_scene(const uint8_t* room, uint32_t roomWidth, uint32_t roomHeight, const uint8_t* light,
+                             uint32_t lightWidth, uint32_t lightHeight, const uint8_t* glass, uint32_t glassWidth,
+                             uint32_t glassHeight) {
+  aurora::gpu::set_locals_scene(room, roomWidth, roomHeight, light, lightWidth, lightHeight, glass, glassWidth,
+                                glassHeight);
 }
 namespace aurora::gx { extern std::atomic<bool> g_pacingExempt; }
 void aurora_set_frame_pacing_exempt(bool exempt) { aurora::gx::g_pacingExempt.store(exempt, std::memory_order_release); }

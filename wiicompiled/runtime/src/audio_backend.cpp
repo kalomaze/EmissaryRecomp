@@ -124,6 +124,11 @@ void AudioBackend::SetMasterVolume(float volume) {
     ApplyGainLocked();
 }
 
+float AudioBackend::OutputGain() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return EffectiveGainLocked();
+}
+
 void AudioBackend::SetMuted(bool muted) {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_muted = muted;

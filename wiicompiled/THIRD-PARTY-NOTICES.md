@@ -89,6 +89,22 @@ RVZ images are decompressed with zstd's single-file decoder, vendored in `runtim
 `runtime/third_party/zstd/LICENSE`.
 Source: <https://github.com/facebook/zstd>
 
+### stb_vorbis 1.25 - MIT / public domain (Unlicense)
+
+Copyright (c) 2017 Sean Barrett.
+Locals Mode's crowd track (Ogg Vorbis) is decoded with stb_vorbis, vendored unchanged in
+`runtime/third_party/stb_vorbis` from commit `033efa1bcb750136ac98e997d53833b758e0089b`; both licenses at the end of
+the file (this project takes the MIT one).
+Source: <https://github.com/nothings/stb>
+
+### Locals Mode's room - CC0 inputs
+
+The still behind Locals Mode (`runtime/assets/brawl_online/locals_*.png`) was rendered by this project
+(`tools/locals_scene`) using public-domain (CC0) materials:
+- Poly Haven's `beige_wall_001` and `gray_pier` HDRI (<https://polyhaven.com>, <https://polyhaven.com/license>);
+- ambientCG's `Plastic018A`, `Plastic011`, `Metal028` and `Plaster002` (<https://ambientcg.com>,
+  <https://docs.ambientcg.com/license/>).
+
 ### pugixml - MIT
 
 Copyright (c) 2006-2025 Arseny Kapoulkine.

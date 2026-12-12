@@ -26,6 +26,7 @@ extern "C" uint8_t* aurora_load_png_rgba(const char* path, uint32_t* width, uint
 #include "keybinds.h"
 #include "game_graphics_options.h"
 #include "runtime_config.h"
+#include "locals_mode.h"
 #include "display_settings.h"
 #include "display_refresh.h"
 #include <dolphin/gx/GXAurora.h>

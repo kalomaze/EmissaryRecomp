@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cwctype>
 #include <cstdio>
 #include <cstdlib>
@@ -59,6 +60,7 @@ TextureWithSampler g_depthBuffer;
 GraphicsPipeline g_CopyPipeline;
 GraphicsPipeline g_PicturePipeline;  // draw_present_picture: the copy with the picture adjustments
 GraphicsPipeline g_CrtPipeline;      // draw_present_picture with a CRT filter on (PictureAdjust::crt)
+GraphicsPipeline g_LocalsPipeline;   // draw_locals: Locals Mode (PictureAdjust::crt 3)
 bool g_bcTexturesSupported = false;
 bool g_safeVertexFetch = false;
 uint32_t g_shaderDebug = 0;
@@ -1233,6 +1235,108 @@ static void create_copy_pipeline() {
   SDL_GPUGraphicsPipelineCreateInfo crtInfo = info;
   crtInfo.fragment_shader = crtFragment->handle;
   g_CrtPipeline = create_graphics_pipeline(crtInfo, "CRT filter pipeline");
+
+  // Locals Mode: a still of a room (rendered offline) with the game on its CRT, in one pass over the whole window,
+  // in linear light. The window's pixel -> the still through a homography (cover fit plus the seat's slight sway, a
+  // camera turning in place), so the room, the glass's coverage, the screen's light on the room and the glass's own
+  // UVs all move together. The room gets the light a white screen throws on it times the picture's mean colour; on
+  // the glass, the picture as the TV filter's consumer set shows it (the AV cable's bandwidth, the beam, no phosphor
+  // mask: the screen is a few hundred pixels tall here, a mask would only beat against them), with a little
+  // halation, added to the glass's own reflections. Film grain last, a trace.
+  shader::Interface localsFs{
+      .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
+      .uniforms = {{"locals", "vec4 h0; vec4 h1; vec4 h2; vec4 pic; vec4 look; vec4 src; vec4 adjust;"}},
+      .textures = {{"efb_texture"}, {"room_texture"}, {"light_texture"}, {"glass_texture"}},
+      .varyings = {{"vec2", "uv"}},
+  };
+  constexpr std::string_view localsHelpers = R"(
+float srgb_encode(float c) { return sel(1.055 * pow(max(c, 0.0031308), 1.0 / 2.4) - 0.055, c * 12.92, c < 0.0031308); }
+)";
+  constexpr std::string_view localsBody = R"(
+  vec3 sp = vec3(vin.uv, 1.0);
+  vec2 s = vec2(dot(locals.h0.xyz, sp), dot(locals.h1.xyz, sp)) / dot(locals.h2.xyz, sp);
+  vec4 room = SAMPLE(room_texture, s);
+  vec3 spill = SAMPLE(light_texture, s).rgb;
+  vec4 glass = SAMPLE(glass_texture, s);
+  // The glass's reflections as rendered (a dark tube) veil a lit picture more than a camera sees them: half.
+  vec3 col = room.rgb * (1.0 - 0.3 * room.a);
+  vec2 texel = locals.src.xy;
+  if (max(spill.r, max(spill.g, spill.b)) > 0.0002) {
+    vec3 mean = vec3(0.0);
+    for (int i = 0; i < 4; i++) {
+      for (int j = 0; j < 3; j++) {
+        vec3 g = SAMPLE_LEVEL(efb_texture, vec2((float(i) + 0.5) * 0.25, (float(j) + 0.5) / 3.0), 0.0).rgb;
+        mean = mean + g * g;
+      }
+    }
+    col = col + spill * (1.0 - room.a) * mean * (locals.look.x / 12.0);  // the room, not the glass that lights it
+  }
+  if (room.a > 0.002) {
+    float lines = locals.pic.z;
+    float cols = locals.pic.w;
+    vec2 uv = vec2((glass.x - 0.5) * locals.pic.x + 0.5, (0.5 - glass.y) * locals.pic.y + 0.5);
+    vec2 inner = (vec2(0.5) - abs(uv - vec2(0.5))) * vec2(cols, lines);
+    float inside = clamp(min(inner.x, inner.y) + 0.5, 0.0, 1.0);
+    float y = uv.y * lines - 0.5;
+    float base = floor(y);
+    float f = y - base;
+    float dx = 1.0 / cols;
+    float density = locals.src.z;
+    float sMax = 0.60;
+    float sMin = mix(sMax, 0.42, clamp((density - 1.5) / 1.5, 0.0, 1.0));
+    vec3 light = vec3(0.0);
+    for (int j = 0; j < 2; j++) {
+      float vy = clamp((base + float(j) + 0.5) / lines, 0.5 * texel.y, 1.0 - 0.5 * texel.y);
+      float accY = 0.0;
+      vec2 accC = vec2(0.0);
+      float wy = 0.0;
+      float wc = 0.0;
+      for (int k = -3; k <= 3; k++) {
+        float t = float(k);
+        float gy = exp2(-0.7213 * t * t / 0.36);
+        float gc = exp2(-0.7213 * t * t / 2.89);
+        float px = clamp(uv.x + t * dx, 0.5 * texel.x, 1.0 - 0.5 * texel.x);
+        vec3 c = SAMPLE_LEVEL(efb_texture, vec2(px, vy), 0.0).rgb;
+        accY = accY + gy * dot(c, vec3(0.299, 0.587, 0.114));
+        accC = accC + gc * vec2(dot(c, vec3(0.596, -0.274, -0.322)), dot(c, vec3(0.211, -0.523, 0.312)));
+        wy = wy + gy;
+        wc = wc + gc;
+      }
+      float lum = accY / wy;
+      vec2 iq = accC / wc;
+      vec3 rgb = vec3(lum + 0.956 * iq.x + 0.621 * iq.y, lum - 0.272 * iq.x - 0.647 * iq.y,
+                      lum - 1.106 * iq.x + 1.703 * iq.y);
+      rgb = clamp(rgb, vec3(0.0), vec3(1.0)) * locals.adjust.x;
+      rgb = (rgb - vec3(0.5)) * locals.adjust.y + vec3(0.5);
+      float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+      float saturation = clamp(max(rgb.r, max(rgb.g, rgb.b)) - min(rgb.r, min(rgb.g, rgb.b)), 0.0, 1.0);
+      float vibrance = locals.adjust.z - 1.0;
+      rgb = mix(vec3(luma), rgb, sel(1.0 + vibrance * (1.0 - saturation), 1.0 + vibrance, vibrance < 0.0));
+      vec3 lin = pow(clamp(rgb, vec3(0.0), vec3(1.0)), vec3(2.4));
+      float d = sel(f, 1.0 - f, j == 1);
+      vec3 sigma = mix(vec3(sMin), vec3(sMax), sqrt(lin));
+      light = light + lin * exp2(vec3(-0.7213 * d * d) / (sigma * sigma)) / (sigma * 2.5066);
+    }
+    vec3 halo = vec3(0.0);
+    for (int i = 0; i < 4; i++) {
+      vec2 o = vec2(sel(-1.0, 1.0, i == 1 || i == 3), sel(-1.0, 1.0, i >= 2)) * vec2(0.018, 0.024);
+      vec3 h = SAMPLE_LEVEL(efb_texture, clamp(uv + o, vec2(0.0), vec2(1.0)), 0.0).rgb;
+      halo = halo + h * h;
+    }
+    col = col + room.a * inside * (light + halo * 0.012) * locals.look.y;
+  }
+  vec2 p = floor(frag_pos.xy) + vec2(locals.look.w * 5.588238, locals.look.w * 3.123451);
+  float n = fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+  vec3 enc = vec3(srgb_encode(col.r), srgb_encode(col.g), srgb_encode(col.b));
+  enc = enc + vec3((n - 0.5) * locals.look.z);
+  out_color = vec4(clamp(enc, vec3(0.0), vec3(1.0)), 1.0);)";
+  const auto localsFragment = shader::create(localsFs, localsHelpers, localsBody, "Locals Mode fragment");
+  if (!localsFragment) {
+    return;
+  }
+  SDL_GPUGraphicsPipelineCreateInfo localsInfo = info;
+  localsInfo.fragment_shader = localsFragment->handle;
+  g_LocalsPipeline = create_graphics_pipeline(localsInfo, "Locals Mode pipeline");
 }
 
 void draw_copy(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Texture& source, const Sampler& sampler) {
@@ -1262,7 +1366,7 @@ void draw_present_picture(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, co
       float view[4];
       float adjust[4];
     } crt{
-        {adjust.crt == 1 ? 1.f : 2.f, lines, lines * sourceWidth / sourceHeight, 0.f},
+        {adjust.crt == 2 ? 2.f : 1.f, lines, lines * sourceWidth / sourceHeight, 0.f},
         {width, height, 1.f / sourceWidth, 1.f / sourceHeight},
         {adjust.brightness, adjust.contrast, adjust.vibrance, 0.f},
     };
@@ -1285,6 +1389,248 @@ void draw_present_picture(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, co
   SDL_PushGPUFragmentUniformData(cmd, 0, &uniforms, sizeof(uniforms));
   const SDL_GPUTextureSamplerBinding binding{.texture = source->handle, .sampler = sampler->handle};
   SDL_BindGPUFragmentSamplers(pass, 0, &binding, 1);
+  SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+}
+
+// Locals Mode's scene: the CPU copy (kept for a new device after a lost one) and its GPU textures.
+namespace {
+struct LocalsScene {
+  std::vector<uint8_t> room;   // RGBA8
+  std::vector<uint8_t> light;  // RGBA8
+  std::vector<uint8_t> glass;  // RGBA8, UVs packed in 16 bits each
+  uint32_t roomWidth = 0, roomHeight = 0, lightWidth = 0, lightHeight = 0, glassWidth = 0, glassHeight = 0;
+  float glassRows = 0.f;  // the share of the still's rows the glass covers (its on-screen height)
+  uint64_t version = 0;
+};
+std::mutex g_localsMutex;
+std::shared_ptr<const LocalsScene> g_localsScene;
+uint64_t g_localsVersion = 0;
+// Presenter-thread only.
+Texture g_localsRoom, g_localsLight, g_localsGlass;
+Sampler g_localsSampler;
+uint64_t g_localsUploaded = 0;     // the scene version tried on this device (0 none)
+uint32_t g_localsGeneration = 0;   // the device it was tried on
+float g_localsGlassRows = 0.f;
+
+void release_locals_textures() {
+  g_localsRoom = {};
+  g_localsLight = {};
+  g_localsGlass = {};
+  g_localsSampler = {};
+  g_localsUploaded = 0;
+}
+
+uint16_t half_from_unit(float v) {
+  // [0, 1] to an IEEE half (for the RG16F fallback): normal halves only, no rounding subtleties needed here.
+  if (v <= 0.f) {
+    return 0;
+  }
+  uint32_t bits = 0;
+  std::memcpy(&bits, &v, 4);
+  const int32_t exponent = static_cast<int32_t>((bits >> 23) & 0xFF) - 127 + 15;
+  if (exponent <= 0) {
+    return 0;
+  }
+  return static_cast<uint16_t>((exponent << 10) | ((bits >> 13) & 0x3FF));
+}
+
+Texture upload_locals_texture(Encoder& encoder, const void* data, uint32_t width, uint32_t height,
+                              SDL_GPUTextureFormat format, uint32_t bytesPerPixel, uint32_t mips, const char* label) {
+  SDL_GPUTextureUsageFlags usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+  if (mips > 1) {
+    usage |= SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+  }
+  Texture texture = create_texture_2d(width, height, format, usage, label, mips);
+  const uint32_t size = width * height * bytesPerPixel;
+  TransferBuffer transfer = texture ? create_transfer_buffer(true, size) : nullptr;
+  if (!transfer) {
+    return nullptr;
+  }
+  void* mapped = SDL_MapGPUTransferBuffer(g_device, transfer->handle, false);
+  if (mapped == nullptr) {
+    Log.error("Locals Mode: could not map an upload buffer: {}", SDL_GetError());
+    return nullptr;
+  }
+  std::memcpy(mapped, data, size);
+  SDL_UnmapGPUTransferBuffer(g_device, transfer->handle);
+  upload_to_texture(encoder, *transfer, 0, width, height, *texture, 0, 0, width, height);
+  return texture;
+}
+} // namespace
+
+void set_locals_scene(const uint8_t* room, uint32_t roomWidth, uint32_t roomHeight, const uint8_t* light,
+                      uint32_t lightWidth, uint32_t lightHeight, const uint8_t* glass, uint32_t glassWidth,
+                      uint32_t glassHeight) noexcept {
+  std::shared_ptr<LocalsScene> scene;
+  if (room != nullptr && light != nullptr && glass != nullptr && roomWidth && roomHeight && lightWidth &&
+      lightHeight && glassWidth && glassHeight) {
+    scene = std::make_shared<LocalsScene>();
+    scene->room.assign(room, room + size_t(roomWidth) * roomHeight * 4);
+    scene->light.assign(light, light + size_t(lightWidth) * lightHeight * 4);
+    scene->glass.assign(glass, glass + size_t(glassWidth) * glassHeight * 4);
+    scene->roomWidth = roomWidth;
+    scene->roomHeight = roomHeight;
+    scene->lightWidth = lightWidth;
+    scene->lightHeight = lightHeight;
+    scene->glassWidth = glassWidth;
+    scene->glassHeight = glassHeight;
+    uint32_t rows = 0;
+    for (uint32_t y = 0; y < roomHeight; ++y) {
+      const uint8_t* row = room + size_t(y) * roomWidth * 4;
+      for (uint32_t x = 0; x < roomWidth; ++x) {
+        if (row[x * 4 + 3] >= 128) {
+          ++rows;
+          break;
+        }
+      }
+    }
+    scene->glassRows = static_cast<float>(rows) / static_cast<float>(roomHeight);
+  }
+  std::lock_guard lock(g_localsMutex);
+  if (scene) {
+    scene->version = ++g_localsVersion;
+  }
+  g_localsScene = std::move(scene);
+}
+
+bool prepare_locals(Encoder& encoder) {
+  std::shared_ptr<const LocalsScene> scene;
+  if (picture_adjust().crt == 3 && g_LocalsPipeline) {
+    std::lock_guard lock(g_localsMutex);
+    scene = g_localsScene;
+  }
+  if (!scene) {
+    if (g_localsRoom || g_localsUploaded != 0) {
+      release_locals_textures();  // the mode is off: its ~40 MB of textures go
+    }
+    return false;
+  }
+  const uint32_t generation = g_deviceGeneration.load(std::memory_order_relaxed);
+  if (g_localsUploaded == scene->version && g_localsGeneration == generation) {
+    return g_localsRoom && g_localsLight && g_localsGlass && g_localsSampler;
+  }
+  release_locals_textures();
+  g_localsUploaded = scene->version;  // one try per scene and device: a failure is logged once, then crt 1 shows
+  g_localsGeneration = generation;
+  uint32_t mips = 1;
+  while ((std::max(scene->roomWidth, scene->roomHeight) >> mips) != 0) {
+    ++mips;
+  }
+  g_localsRoom = upload_locals_texture(encoder, scene->room.data(), scene->roomWidth, scene->roomHeight,
+                                       SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB, 4, mips, "Locals room");
+  g_localsLight = upload_locals_texture(encoder, scene->light.data(), scene->lightWidth, scene->lightHeight,
+                                        SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB, 4, 1, "Locals screen light");
+  // The glass's UVs as two 16-bit channels, filtered (RG16 unorm; RG16 float where that can't be sampled).
+  const bool unorm = SDL_GPUTextureSupportsFormat(g_device, SDL_GPU_TEXTUREFORMAT_R16G16_UNORM,
+                                                  SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER);
+  std::vector<uint16_t> uv(size_t(scene->glassWidth) * scene->glassHeight * 2);
+  for (size_t i = 0; i < uv.size() / 2; ++i) {
+    const uint8_t* p = &scene->glass[i * 4];
+    const uint16_t u = static_cast<uint16_t>((p[0] << 8) | p[1]);
+    const uint16_t v = static_cast<uint16_t>((p[2] << 8) | p[3]);
+    uv[i * 2] = unorm ? u : half_from_unit(u / 65535.f);
+    uv[i * 2 + 1] = unorm ? v : half_from_unit(v / 65535.f);
+  }
+  g_localsGlass = upload_locals_texture(encoder, uv.data(), scene->glassWidth, scene->glassHeight,
+                                        unorm ? SDL_GPU_TEXTUREFORMAT_R16G16_UNORM : SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT,
+                                        4, 1, "Locals glass UVs");
+  if (!g_localsRoom || !g_localsLight || !g_localsGlass) {
+    Log.error("Locals Mode: the scene's textures could not be made; the TV filter shows instead");
+    g_localsRoom = {};
+    g_localsLight = {};
+    g_localsGlass = {};
+    return false;
+  }
+  encoder.end_copy_pass();
+  SDL_GenerateMipmapsForGPUTexture(encoder.cmd(), g_localsRoom->handle);
+  g_localsSampler = linear_clamp_sampler();
+  g_localsGlassRows = scene->glassRows;
+  Log.info("Locals Mode: scene {}x{} uploaded ({} mips, glass UVs {})", scene->roomWidth, scene->roomHeight, mips,
+           unorm ? "RG16" : "RG16F");
+  return g_localsSampler != nullptr;
+}
+
+void draw_locals(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Texture& source, const Sampler& sampler,
+                 float width, float height, float pictureAspect) {
+  if (!g_LocalsPipeline || !g_localsRoom || !g_localsLight || !g_localsGlass || !g_localsSampler || !source ||
+      !sampler || width < 1.f || height < 1.f) {
+    return;
+  }
+  const PictureAdjust adjust = picture_adjust();
+  // The still's camera: a 16:9 frame whose half height is tan(kTanV) (a long lens, as from a seat a couple of metres
+  // back); the window shows it at the window's shape (cover fit) and 1.5% in, the margin the sway turns in, the crop
+  // kept round the TV (a little right of and below the still's middle) so an ultrawide window keeps its controls.
+  constexpr float kTanV = 0.10540f;
+  const float sceneAspect = static_cast<float>(g_localsRoom->width) / static_cast<float>(g_localsRoom->height);
+  const float tanH = kTanV * sceneAspect;
+  const float windowAspect = width / height;
+  float spanX = windowAspect < sceneAspect ? windowAspect / sceneAspect : 1.f;
+  float spanY = windowAspect < sceneAspect ? 1.f : sceneAspect / windowAspect;
+  spanX *= 0.985f;
+  spanY *= 0.985f;
+  // The sway: a head held still, never quite. Slow incommensurate sines, a few hundredths of a degree.
+  const double t = static_cast<double>(SDL_GetTicksNS()) * 1e-9;
+  const float deg = 3.14159265f / 180.f;
+  const float yaw = deg * static_cast<float>(0.030 * std::sin(t * 0.37) + 0.018 * std::sin(t * 0.91 + 1.3) +
+                                             0.008 * std::sin(t * 2.3 + 0.4));
+  const float pitch = deg * static_cast<float>(0.024 * std::sin(t * 0.29 + 2.1) + 0.014 * std::sin(t * 0.77 + 0.2) +
+                                               0.006 * std::sin(t * 1.9 + 2.7));
+  const float roll = deg * static_cast<float>(0.035 * std::sin(t * 0.23 + 0.8) + 0.012 * std::sin(t * 0.61));
+  // window uv -> still uv (A), -> camera ray (B), turned (R), -> still uv (C): H = C R B A.
+  const float originX = std::clamp(0.56f - 0.5f * spanX, 0.f, 1.f - spanX);
+  const float originY = std::clamp(0.56f - 0.5f * spanY, 0.f, 1.f - spanY);
+  const float A[9] = {spanX, 0.f, originX, 0.f, spanY, originY, 0.f, 0.f, 1.f};
+  const float B[9] = {2.f * tanH, 0.f, -tanH, 0.f, -2.f * kTanV, kTanV, 0.f, 0.f, 1.f};
+  const float cy = std::cos(yaw), sy = std::sin(yaw), cx = std::cos(pitch), sx = std::sin(pitch), cz = std::cos(roll),
+              sz = std::sin(roll);
+  const float Ry[9] = {cy, 0.f, sy, 0.f, 1.f, 0.f, -sy, 0.f, cy};
+  const float Rx[9] = {1.f, 0.f, 0.f, 0.f, cx, -sx, 0.f, sx, cx};
+  const float Rz[9] = {cz, -sz, 0.f, sz, cz, 0.f, 0.f, 0.f, 1.f};
+  const float C[9] = {0.5f / tanH, 0.f, 0.5f, 0.f, -0.5f / kTanV, 0.5f, 0.f, 0.f, 1.f};
+  const auto mul = [](const float* a, const float* b, float* out) {
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c < 3; ++c) {
+        out[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c];
+      }
+    }
+  };
+  float m0[9], m1[9], m2[9], m3[9], h[9];
+  mul(B, A, m0);
+  mul(Rz, m0, m1);
+  mul(Rx, m1, m2);
+  mul(Ry, m2, m3);
+  mul(C, m3, h);
+  // The picture on the 4:3 glass: a wider picture letterboxed, a narrower one pillarboxed, overscanned as a real set
+  // is (the raster runs a little past the glass the bezel leaves showing, whose UVs are about 0.04..0.96).
+  constexpr float kGlass = 4.f / 3.f;
+  constexpr float kPictureSpan = 1.0f;
+  const float aspect = pictureAspect > 0.1f ? pictureAspect : kGlass;
+  const float picW = kPictureSpan * (aspect > kGlass ? 1.f : aspect / kGlass);
+  const float picH = kPictureSpan * (aspect > kGlass ? kGlass / aspect : 1.f);
+  const float sourceWidth = static_cast<float>(std::max<uint32_t>(source->width, 1));
+  const float sourceHeight = static_cast<float>(std::max<uint32_t>(source->height, 1));
+  const float lines = std::min(sourceHeight, 480.f);
+  const float density = g_localsGlassRows * height / spanY * picH / lines;
+  struct {
+    float h0[4], h1[4], h2[4], pic[4], look[4], src[4], adjust[4];
+  } u{
+      {h[0], h[1], h[2], 0.f},
+      {h[3], h[4], h[5], 0.f},
+      {h[6], h[7], h[8], 0.f},
+      {1.f / picW, 1.f / picH, lines, lines * aspect},
+      {2.2f, 1.15f, 0.010f, static_cast<float>(std::fmod(t * 60.0, 1024.0))},
+      {1.f / sourceWidth, 1.f / sourceHeight, density, 0.f},
+      {adjust.brightness, adjust.contrast, adjust.vibrance, 0.f},
+  };
+  SDL_BindGPUGraphicsPipeline(pass, g_LocalsPipeline->handle);
+  SDL_PushGPUFragmentUniformData(cmd, 0, &u, sizeof(u));
+  const SDL_GPUTextureSamplerBinding bindings[4] = {
+      {.texture = source->handle, .sampler = sampler->handle},
+      {.texture = g_localsRoom->handle, .sampler = g_localsSampler->handle},
+      {.texture = g_localsLight->handle, .sampler = g_localsSampler->handle},
+      {.texture = g_localsGlass->handle, .sampler = g_localsSampler->handle},
+  };
+  SDL_BindGPUFragmentSamplers(pass, 0, bindings, 4);
   SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
 }
 
@@ -1698,6 +2044,8 @@ void shutdown() {
   g_CopyPipeline = {};
   g_PicturePipeline = {};
   g_CrtPipeline = {};
+  g_LocalsPipeline = {};
+  release_locals_textures();
   g_frameBuffer = {};
   g_frameBufferResolved = {};
   g_depthBuffer = {};

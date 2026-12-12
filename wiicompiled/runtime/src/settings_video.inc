@@ -11,7 +11,8 @@ int g_sharpening = RuntimeConfigFile::Sharpening(0);
 int g_brightness = RuntimeConfigFile::Brightness(0);
 int g_contrast = RuntimeConfigFile::Contrast(0);
 int g_vibrance = RuntimeConfigFile::Vibrance(0);
-uint32_t g_crt = RuntimeConfigFile::Crt(0);  // 0 off, 1 TV, 2 PVM (aurora_set_crt_filter)
+uint32_t g_crt = RuntimeConfigFile::Crt(0);  // 0 off, 1 TV, 2 PVM, 3 Locals Mode (aurora_set_crt_filter, LocalsMode)
+int g_crowdVolumePercent = static_cast<int>(RuntimeConfigFile::CrowdVolume(1.0f) * 100.0f + 0.5f);
 bool g_vsyncAuto = RuntimeConfigFile::VSyncAuto();
 
 // Each preset sets these together; any other combination is Custom. The frame rate is the player's (it follows the
@@ -102,6 +103,7 @@ void ApplyPictureAdjustments() {
     aurora_set_picture_adjustments(static_cast<float>(g_sharpening) / 100.0f, 1.0f + static_cast<float>(g_brightness) / 100.0f,
                                    1.0f + static_cast<float>(g_contrast) / 100.0f, 1.0f + static_cast<float>(g_vibrance) / 100.0f);
     aurora_set_crt_filter(g_crt);
+    LocalsMode::SetEnabled(g_crt == 3);
 }
 
 // At start, after the GPU is known (InitializeRuntimeSettings).
@@ -118,11 +120,11 @@ void InitializeVideoSettings() {
     }
     ApplyPictureAdjustments();
     const int preset = CurrentQualityPreset();
-    static constexpr const char* kCrtLogNames[] = {"off", "TV", "PVM"};
+    static constexpr const char* kCrtLogNames[] = {"off", "TV", "PVM", "Locals Mode"};
     RT_LOGF(RT_TAG_CONFIG, "video: quality %s, %.2fx, MSAA %ux, anisotropy %ux, bloom %s, V-Sync %s, sharpening %d%%, CRT %s\n",
             preset >= 0 ? kQualityPresets[static_cast<size_t>(preset)].name : "CUSTOM", g_resolutionScale, g_msaa, g_anisotropy,
             BloomOn() ? "on" : "off", g_vsyncAuto ? "auto" : (g_vsync.load() ? "on" : "off"), g_sharpening,
-            kCrtLogNames[g_crt <= 2 ? g_crt : 0]);
+            kCrtLogNames[g_crt <= 3 ? g_crt : 0]);
 }
 
 // V-Sync's automatic setting, each frame, on every platform: off, so presents never wait for a refresh (Brawl Online
@@ -195,16 +197,31 @@ void VSyncRow(std::vector<MenuRow>& rows) {
 }
 
 void PictureRows(std::vector<MenuRow>& rows) {
-    // The CRT filter: off, a consumer TV on the Wii's AV cable (what the game was made to be seen on), or a studio
-    // monitor on component. Sharpening does nothing under it, so its row is left out while it is on.
-    static constexpr const char* kCrtNames[] = {"OFF", "TV", "PVM"};
-    const int crt = static_cast<int>(g_crt <= 2 ? g_crt : 0);
-    rows.push_back({"CRT filter", kCrtNames[crt], "TV: a CRT television on the Wii's AV cable. PVM: a studio monitor on component.",
+    // The CRT filter: off, a consumer TV on the Wii's AV cable (what the game was made to be seen on), a studio monitor
+    // on component, or Locals Mode (the TV in a room at a local, a crowd behind; locals_mode.h), which has a volume of
+    // its own. Sharpening does nothing under any of them, so its row is left out while one is on.
+    static constexpr const char* kCrtNames[] = {"OFF", "TV", "PVM", "LOCALS MODE"};
+    const int crt = static_cast<int>(g_crt <= 3 ? g_crt : 0);
+    rows.push_back({"CRT filter", kCrtNames[crt],
+                    "TV: a CRT television on the Wii's AV cable. PVM: a studio monitor on component. Locals Mode: that TV "
+                    "at a local, at 480p, with the crowd.",
                     [crt](int step) {
-                        g_crt = static_cast<uint32_t>(Cycle(crt, step, 3));
-                        aurora_set_crt_filter(g_crt);
+                        g_crt = static_cast<uint32_t>(Cycle(crt, step, 4));
+                        ApplyPictureAdjustments();
                         RuntimeConfigFile::SetCrt(g_crt);
                     }});
+    if (g_crt == 3) {
+        rows.push_back({"Crowd Volume", std::to_string(g_crowdVolumePercent) + "%", "Left and right change it.", [](int step) {
+                            if (step == 0) return;
+                            g_crowdVolumePercent = std::clamp(g_crowdVolumePercent + step * 5, 0, 100);
+                            LocalsMode::SetCrowdVolume(g_crowdVolumePercent / 100.0f);
+                            RuntimeConfigFile::SetCrowdVolume(g_crowdVolumePercent / 100.0f);
+                        }, true, g_crowdVolumePercent, [](int value, bool letGo) {
+                            g_crowdVolumePercent = std::clamp(value, 0, 100);
+                            LocalsMode::SetCrowdVolume(g_crowdVolumePercent / 100.0f);
+                            if (letGo) RuntimeConfigFile::SetCrowdVolume(g_crowdVolumePercent / 100.0f);
+                        }});
+    }
     if (g_crt != 0) {
         PictureAdjustRows(rows);
         return;

@@ -257,7 +257,8 @@ uint16_t texture_anisotropy() noexcept;
 // Display-only adjustments of the game picture in the present pass (draw_present_picture). Sharpening 0..1
 // (contrast-adaptive); brightness, contrast and vibrance 1 = as the game draws it.
 // crt: the CRT filter (draw_present_picture's CRT pipeline), 0 off, 1 a consumer TV on the Wii's AV cable, 2 a studio
-// monitor on component; it takes the place of sharpening.
+// monitor on component, 3 Locals Mode (draw_locals, the TV filter until its scene is set); it takes the place of
+// sharpening.
 struct PictureAdjust {
   float sharpening = 0.f;
   float brightness = 1.f;
@@ -270,6 +271,20 @@ struct PictureAdjust {
 };
 void set_picture_adjust(const PictureAdjust& adjust) noexcept;
 PictureAdjust picture_adjust() noexcept;
+// Locals Mode (crt 3): a room seen from a player's seat, the game on its CRT. `room` RGBA8 (sRGB colour, alpha the
+// TV glass's coverage), `light` RGBA8 (sRGB: the light a white screen throws on the room), `glass` RGBA8 (the glass's
+// own UVs per pixel: u = R*256+G, v = B*256+A over 65535, v up); all three frame the same 16:9 picture. Copied; the
+// GPU textures are made on the next present. Null `room` drops the scene. Without one, crt 3 draws as crt 1.
+void set_locals_scene(const uint8_t* room, uint32_t roomWidth, uint32_t roomHeight, const uint8_t* light,
+                      uint32_t lightWidth, uint32_t lightHeight, const uint8_t* glass, uint32_t glassWidth,
+                      uint32_t glassHeight) noexcept;
+// Uploads the scene if it changed (or the device is new): call outside any pass, before the present's render pass.
+// True when Locals Mode is on and its scene is ready to draw.
+bool prepare_locals(Encoder& encoder);
+// Draws Locals Mode over the whole bound target (`width` x `height` pixels), the game's picture (`pictureAspect`,
+// width over height, as it would show on the screen) on the TV's glass.
+void draw_locals(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Texture& source, const Sampler& sampler,
+                 float width, float height, float pictureAspect);
 // The device's memory in bytes (its largest device-local heap) and whether it is an integrated GPU, from Vulkan's
 // own description of the device in use (0 / false when it could not be read).
 uint64_t adapter_memory_bytes() noexcept;

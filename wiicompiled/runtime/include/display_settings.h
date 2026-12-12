@@ -50,6 +50,9 @@ bool SurfaceWide();
 // The width over height the picture is shown at (Brawl Online's core: the game draws for it, the plugin rescaling
 // GX's projection; docs/game-code.md "Any screen shape" in brawlonline.net). 0 until the surface is known in Fill.
 float PictureAspect();
+// Locals Mode (the CRT filter's room) on or off: while on, the game renders 480 lines at 4:3 (16:9 where the shape
+// can't change live), the player's own settings kept (Current/Latest still give them). Next frame boundary.
+void SetLocalsOverride(bool on);
 // Render height for a scale (480 lines per 1x).
 float LinesForScale(float renderScale);
 

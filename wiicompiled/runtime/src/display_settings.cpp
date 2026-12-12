@@ -29,6 +29,7 @@ bool g_bootWidescreen = true;
 bool g_rendererDirty = true;
 uint32_t g_surfaceWidth = 0;
 uint32_t g_surfaceHeight = 0;
+bool g_localsOverride = false;
 
 // The game booted in 4:3: neither widescreen mode exists until the next start.
 int32_t EffectiveAspect(int32_t aspect) {
@@ -46,6 +47,17 @@ bool CoreDrawsShape() {
 bool SurfaceWiderThan169() {
     return g_surfaceWidth != 0 && g_surfaceHeight != 0 &&
            static_cast<float>(g_surfaceWidth) / static_cast<float>(g_surfaceHeight) > kRatio16x9;
+}
+
+// Locals Mode (the CRT filter's room): the game at 480 lines and 4:3, the shape of the room's TV, whatever the player
+// picked (their settings stay as they are, and come back with the mode off). 4:3 needs the shape drawn live, which
+// Brawl Online's core does; without it a widescreen boot keeps 16:9 (letterboxed on the TV).
+Settings Overridden(Settings settings) {
+    if (g_localsOverride) {
+        settings.renderScale = 1.0f;
+        settings.aspect = CoreDrawsShape() || !g_bootWidescreen ? kAspect4x3 : kAspect16x9;
+    }
+    return settings;
 }
 
 // Render scale 0 ("match screen resolution"): exactly as many lines as the picture is tall on the
@@ -153,7 +165,7 @@ void OnFrameBoundary(uint32_t surfaceWidth, uint32_t surfaceHeight) {
                 g_rendererDirty = true;
             }
         }
-        settings = g_current;
+        settings = Overridden(g_current);
         renderer = g_rendererDirty;
         g_rendererDirty = false;
     }
@@ -185,13 +197,21 @@ bool AspectNeedsRestart(int32_t aspect) {
 
 float PictureAspect() {
     std::lock_guard<std::mutex> lock(g_mutex);
-    switch (EffectiveAspect(g_current.aspect)) {
+    switch (EffectiveAspect(Overridden(g_current).aspect)) {
     case kAspect4x3: return 4.0f / 3.0f;
     case kAspectCinematic: return kRatioCinematic;
     case kAspectFill:
         return g_surfaceWidth && g_surfaceHeight ? static_cast<float>(g_surfaceWidth) / static_cast<float>(g_surfaceHeight)
                                                  : 0.0f;
     default: return kRatio16x9;
+    }
+}
+
+void SetLocalsOverride(bool on) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_localsOverride != on) {
+        g_localsOverride = on;
+        g_rendererDirty = true;
     }
 }
 

@@ -159,8 +159,15 @@ uint32_t aurora_get_texture_anisotropy();
 void aurora_set_picture_adjustments(float sharpening, float brightness, float contrast, float vibrance);
 // Display only: the CRT filter over the game picture, 0 off, 1 a consumer TV on the Wii's AV cable (480i composite:
 // slot mask, soft colour, curved glass), 2 a studio monitor on component (480p: aperture grille, scan lines). The
-// player's brightness, contrast and vibrance still apply; sharpening does not while it is on.
+// player's brightness, contrast and vibrance still apply; sharpening does not while it is on. 3 Locals Mode: the game on
+// the TV of a room (aurora_set_locals_scene), over the whole window; the TV filter (1) until a scene is set.
 void aurora_set_crt_filter(uint32_t mode);
+// Locals Mode's room, three pictures framing the same 16:9 still: `room` RGBA8 (sRGB colour; alpha, how much of each
+// pixel is the TV's glass), `light` RGBA8 (sRGB, the light a white screen throws on the room), `glass` RGBA8 (the
+// glass's own UVs per pixel, u = R*256+G and v = B*256+A over 65535, v up). Copied. A null `room` drops the scene.
+void aurora_set_locals_scene(const uint8_t* room, uint32_t roomWidth, uint32_t roomHeight, const uint8_t* light,
+                             uint32_t lightWidth, uint32_t lightHeight, const uint8_t* glass, uint32_t glassWidth,
+                             uint32_t glassHeight);
 uint32_t aurora_get_frame_interpolation_fps();
 
 // Newly encountered GX pipelines compile on the bounded worker queue. Draws whose pipeline is not

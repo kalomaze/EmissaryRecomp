@@ -56,9 +56,10 @@ struct RuntimeUserConfig {
     std::optional<int32_t> brightness;    // [video] brightness, contrast, vibrance: -50..50, 0 = as the game draws it
     std::optional<int32_t> contrast;
     std::optional<int32_t> vibrance;
-    std::optional<uint32_t> crt;          // [video] crt = "off", "tv" or "pvm": the CRT filter, display only
+    std::optional<uint32_t> crt;          // [video] crt = "off", "tv", "pvm" or "locals": the CRT filter, display only
     std::optional<uint32_t> disabledPostProcessingPaths;
     std::optional<float> audioVolume;
+    std::optional<float> audioCrowdVolume;  // [audio] crowd_volume: Locals Mode's crowd, 0..1
     std::optional<float> audioMusicVolume;
     std::optional<float> audioSoundEffectsVolume;
     std::optional<float> audioUiVolume;
@@ -511,6 +512,7 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
         if (*value == "off") config.crt = 0u;
         else if (*value == "tv") config.crt = 1u;
         else if (*value == "pvm") config.crt = 2u;
+        else if (*value == "locals") config.crt = 3u;
     }
     config.textureReplacements = FindConfigValue<bool>(document, "video", "texture_replacements");
     config.textureDumps = FindConfigValue<bool>(document, "video", "texture_dumps");
@@ -528,6 +530,7 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.audioSoundEffectsVolume = readVolume("sound_effects_volume");
     config.audioUiVolume = readVolume("ui_volume");
     config.audioVoicesVolume = readVolume("voices_volume");
+    config.audioCrowdVolume = readVolume("crowd_volume");
     config.audioMuted = FindConfigValue<bool>(document, "audio", "muted");
     config.audioMixWorker = FindConfigValue<bool>(document, "audio", "mix_worker");
     config.attenuateMusicWhenMediaPlays =
@@ -886,11 +889,11 @@ inline bool SetVibrance(int32_t value) {
     return WriteSetting("video", "vibrance", std::to_string(value));
 }
 
-// The CRT filter (display only): 0 off, 1 a consumer TV, 2 a studio monitor (PVM).
+// The CRT filter (display only): 0 off, 1 a consumer TV, 2 a studio monitor (PVM), 3 Locals Mode (the TV in a room).
 inline uint32_t Crt(uint32_t fallback = 0) { return Get().crt.value_or(fallback); }
 inline bool SetCrt(uint32_t value) {
-    static constexpr const char* kNames[] = {"off", "tv", "pvm"};
-    value = value <= 2 ? value : 0;
+    static constexpr const char* kNames[] = {"off", "tv", "pvm", "locals"};
+    value = value <= 3 ? value : 0;
     Mutable().crt = value;
     return WriteSetting("video", "crt", FormatString(kNames[value]));
 }
@@ -980,6 +983,14 @@ inline bool SetAudioVolume(float value) {
     std::ostringstream formatted;
     formatted << value;
     return WriteSetting("audio", "volume", formatted.str());
+}
+
+inline bool SetCrowdVolume(float value) {
+    value = std::clamp(value, 0.0f, 1.0f);
+    Mutable().audioCrowdVolume = value;
+    std::ostringstream formatted;
+    formatted << value;
+    return WriteSetting("audio", "crowd_volume", formatted.str());
 }
 
 inline bool SetMusicVolume(float value) {
@@ -1105,6 +1116,11 @@ inline bool MetalFxSpatialUpscaling(bool fallback = false) {
 
 inline float AudioVolume(float fallback = 1.0f) {
     return std::clamp(Get().audioVolume.value_or(fallback), 0.0f, 1.0f);
+}
+
+// Locals Mode's crowd track, 0..1 (the master volume and Mute over it).
+inline float CrowdVolume(float fallback = 1.0f) {
+    return std::clamp(Get().audioCrowdVolume.value_or(fallback), 0.0f, 1.0f);
 }
 
 inline float MusicVolume(float fallback = 1.0f) {
