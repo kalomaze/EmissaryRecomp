@@ -207,9 +207,7 @@ void CrtRows(std::vector<MenuRow>& rows) {
     // its own. Sharpening does nothing under any of them, so PictureRows leaves its row out while one is on.
     static constexpr const char* kCrtNames[] = {"OFF", "TV", "PVM", "LOCALS MODE"};
     const int crt = static_cast<int>(g_crt <= 3 ? g_crt : 0);
-    rows.push_back({"CRT filter", kCrtNames[crt],
-                    "TV: a CRT television on the Wii's AV cable. PVM: a studio monitor on component. Locals Mode: that TV "
-                    "at a local, at 480p, with the crowd.",
+    rows.push_back({"CRT filter", kCrtNames[crt], "",
                     [crt](int step) {
                         g_crt = static_cast<uint32_t>(Cycle(crt, step, 4));
                         ApplyPictureAdjustments();
