@@ -25,6 +25,8 @@
 #define STB_VORBIS_NO_STDIO
 #define STB_VORBIS_NO_PUSHDATA_API
 #include "../third_party/stb_vorbis/stb_vorbis.c"
+#define STBI_NO_STDIO
+#include "../third_party/stb_image/stb_image.h"
 
 extern "C" uint8_t* aurora_load_png_rgba(const char* path, uint32_t* width, uint32_t* height);
 
@@ -50,6 +52,11 @@ Crowd* g_crowd = nullptr;  // while on (StopCrowd frees it after SDL stops calli
 std::filesystem::path ResourcePath(const char* file) {
     const auto base = RuntimeConfigFile::ExecutableDirectory();
     return (base ? *base : std::filesystem::path{}) / "Sys" / "Resources" / file;
+}
+
+std::vector<unsigned char> ReadWhole(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::vector<unsigned char>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 }
 
 void SDLCALL FeedCrowd(void* userdata, SDL_AudioStream* stream, int additional, int) {
@@ -81,8 +88,7 @@ void SDLCALL FeedCrowd(void* userdata, SDL_AudioStream* stream, int additional, 
 
 void StartCrowd() {
     const auto path = ResourcePath("locals_crowd.ogg");
-    std::ifstream in(path, std::ios::binary);
-    std::vector<unsigned char> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::vector<unsigned char> file = ReadWhole(path);
     if (file.empty()) {
         RT_LOGF(RT_TAG_AUDIO, "Locals Mode: no crowd (%s missing)\n", RuntimeConfigFile::PathToUtf8(path).c_str());
         return;
@@ -134,25 +140,51 @@ void StopCrowd() {
     g_crowd = nullptr;
 }
 
+// A JPEG as RGBA8 (alpha 255), free with std::free (stb_image allocates with malloc).
+uint8_t* LoadJpegRgba(const std::filesystem::path& path, uint32_t* width, uint32_t* height) {
+    const std::vector<unsigned char> file = ReadWhole(path);
+    if (file.empty()) return nullptr;
+    int w = 0, h = 0, channels = 0;
+    stbi_uc* rgba = stbi_load_from_memory(file.data(), static_cast<int>(file.size()), &w, &h, &channels, 4);
+    if (!rgba) return nullptr;
+    *width = static_cast<uint32_t>(w);
+    *height = static_cast<uint32_t>(h);
+    return rgba;
+}
+
+// The room (JPEG) takes the glass's coverage (a grey PNG of the same size) as its alpha; the light is a JPEG; the
+// glass's UVs a PNG.
 bool LoadScene() {
     struct Picture {
         const char* file;
+        bool jpeg;
         uint8_t* rgba = nullptr;
         uint32_t w = 0, h = 0;
-    } room{"locals_room.png"}, light{"locals_light.png"}, glass{"locals_glass.png"};
+    } room{"locals_room.jpg", true}, cover{"locals_cover.png", false}, light{"locals_light.jpg", true},
+        glass{"locals_glass.png", false};
     bool ok = true;
-    for (Picture* p : {&room, &light, &glass}) {
-        const std::string path = RuntimeConfigFile::PathToUtf8(ResourcePath(p->file));
-        p->rgba = aurora_load_png_rgba(path.c_str(), &p->w, &p->h);
+    for (Picture* p : {&room, &cover, &light, &glass}) {
+        const auto path = ResourcePath(p->file);
+        p->rgba = p->jpeg ? LoadJpegRgba(path, &p->w, &p->h)
+                          : aurora_load_png_rgba(RuntimeConfigFile::PathToUtf8(path).c_str(), &p->w, &p->h);
         if (!p->rgba) {
-            RT_LOGF(RT_TAG_CONFIG, "Locals Mode: %s missing or unreadable; the TV filter shows instead\n", path.c_str());
+            RT_LOGF(RT_TAG_CONFIG, "Locals Mode: %s missing or unreadable; the TV filter shows instead\n",
+                    RuntimeConfigFile::PathToUtf8(path).c_str());
             ok = false;
         }
     }
+    if (ok && (cover.w != room.w || cover.h != room.h)) {
+        RT_LOGF(RT_TAG_CONFIG,
+                "Locals Mode: the glass's coverage is %ux%u, the room %ux%u; the TV filter shows instead\n", cover.w,
+                cover.h, room.w, room.h);
+        ok = false;
+    }
     if (ok) {
+        const size_t pixels = static_cast<size_t>(room.w) * room.h;
+        for (size_t i = 0; i < pixels; ++i) room.rgba[i * 4 + 3] = cover.rgba[i * 4];
         aurora_set_locals_scene(room.rgba, room.w, room.h, light.rgba, light.w, light.h, glass.rgba, glass.w, glass.h);
     }
-    for (Picture* p : {&room, &light, &glass}) std::free(p->rgba);
+    for (Picture* p : {&room, &cover, &light, &glass}) std::free(p->rgba);
     return ok;
 }
 

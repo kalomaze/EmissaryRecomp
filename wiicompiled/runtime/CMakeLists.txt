@@ -474,8 +474,10 @@ file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS "src/*.cpp")
 set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/src/lean_base.cpp" PROPERTIES
     SKIP_UNITY_BUILD_INCLUSION ON
     SKIP_PRECOMPILE_HEADERS ON)
-# Locals Mode's Ogg Vorbis decoder (stb_vorbis): its macros stay out of unity batches and the precompiled header.
-set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/src/locals_vorbis.cpp" PROPERTIES
+# Locals Mode's Ogg Vorbis and JPEG decoders (stb_vorbis, stb_image): their macros stay out of unity batches and the
+# precompiled header.
+set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/src/locals_vorbis.cpp" "${CMAKE_CURRENT_LIST_DIR}/src/locals_image.cpp"
+    PROPERTIES
     SKIP_UNITY_BUILD_INCLUSION ON
     SKIP_PRECOMPILE_HEADERS ON)
 # macOS's display timing (V-Sync's display lock) includes CoreVideo, whose headers don't mix with the Wii SDK's.

@@ -127,10 +127,11 @@ if(BRAWL_ONLINE_ROOT)
         "${MKW_RUNTIME_SOURCE_DIR}/assets/brawl_online/emissary_wordmark.png"
         # Emissary's icon, for the window on Linux (tools/make_emissary_icon.py).
         "${MKW_RUNTIME_SOURCE_DIR}/assets/icon/emissary.png"
-        # Locals Mode's room (rendered offline in Blender: the still, the screen's light on it, the glass's UVs;
-        # locals_mode.h).
-        "${MKW_RUNTIME_SOURCE_DIR}/assets/brawl_online/locals_room.png"
-        "${MKW_RUNTIME_SOURCE_DIR}/assets/brawl_online/locals_light.png"
+        # Locals Mode's room (rendered offline in Blender: the still and the screen's light on it as JPEGs, the
+        # glass's coverage and UVs as PNGs; locals_mode.h, tools/locals_scene).
+        "${MKW_RUNTIME_SOURCE_DIR}/assets/brawl_online/locals_room.jpg"
+        "${MKW_RUNTIME_SOURCE_DIR}/assets/brawl_online/locals_cover.png"
+        "${MKW_RUNTIME_SOURCE_DIR}/assets/brawl_online/locals_light.jpg"
         "${MKW_RUNTIME_SOURCE_DIR}/assets/brawl_online/locals_glass.png"
         # Its crowd: a tournament recording's audio, 5 s to 9:20, faded out at the end and in at the start so it
         # loops, at about -17 LUFS (Ogg Vorbis q2). Without it Locals Mode plays silent.

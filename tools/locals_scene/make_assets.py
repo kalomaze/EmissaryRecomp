@@ -1,6 +1,8 @@
 """Packs the Blender passes into the recomp's Locals assets.
-locals_room.png  RGBA 8-bit: the room (sRGB) + the glass's coverage (alpha).
-locals_light.png RGB 8-bit: the light the screen throws on the room (white screen), half size.
+locals_room.jpg  the room (sRGB), JPEG quality 95, 4:4:4 (the render is denoised: a seventh of a PNG's size, the
+                 difference under 1 level in 255 on average).
+locals_cover.png grey 8-bit, the room's size: the glass's coverage (the recomp makes it the room's alpha).
+locals_light.jpg the light the screen throws on the room (white screen), half size, JPEG quality 92.
 locals_glass.png RGBA 8-bit, half size: the glass's own UVs per pixel, u = R*256+G, v = B*256+A over 65535
                  (v up), spread a few pixels past the glass so filtered lookups at its edge stay valid."""
 import cv2, numpy as np
@@ -12,10 +14,10 @@ alpha = uvp[..., 3].astype(np.float64) / 65535.0
 exposure = 1.0          # the uv pass renders at exposure 0
 u = uvp[..., 2] / 65535.0 / exposure
 v = uvp[..., 1] / 65535.0 / exposure
-room = np.dstack([base, np.round(alpha * 255).astype(np.uint8)])
-Image.fromarray(room, "RGBA").save(OUT + "locals_room.png", optimize=True)
+Image.fromarray(base, "RGB").save(OUT + "locals_room.jpg", quality=95, subsampling=0, optimize=True)
+Image.fromarray(np.round(alpha * 255).astype(np.uint8), "L").save(OUT + "locals_cover.png", optimize=True)
 light = Image.open("E:/brawl-online-testing/locals/scene/out/screenlight.png").convert("RGB")
-light.save(OUT + "locals_light.png", optimize=True)
+light.save(OUT + "locals_light.jpg", quality=92, subsampling=0, optimize=True)
 # half-size UVs: average the covered pixels only, then grow outward
 h, w = alpha.shape
 def half(a):

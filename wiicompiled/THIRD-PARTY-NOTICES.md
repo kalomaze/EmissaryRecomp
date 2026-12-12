@@ -97,13 +97,24 @@ Locals Mode's crowd track (Ogg Vorbis) is decoded with stb_vorbis, vendored unch
 the file (this project takes the MIT one).
 Source: <https://github.com/nothings/stb>
 
-### Locals Mode's room - CC0 inputs
+### stb_image 2.33 - MIT / public domain (Unlicense)
 
-The still behind Locals Mode (`runtime/assets/brawl_online/locals_*.png`) was rendered by this project
-(`tools/locals_scene`) using public-domain (CC0) materials:
+Copyright (c) 2017 Sean Barrett.
+Locals Mode's room and the light on it (JPEG) are decoded with stb_image (JPEG only), vendored unchanged in
+`runtime/third_party/stb_image` from the same commit as stb_vorbis; both licenses at the end of the file (this
+project takes the MIT one).
+Source: <https://github.com/nothings/stb>
+
+### Locals Mode's room - CC0 inputs and a bought model
+
+The still behind Locals Mode (`runtime/assets/brawl_online/locals_room.jpg`, `locals_light.jpg`, `locals_cover.png`,
+`locals_glass.png`) was rendered by this project (`tools/locals_scene`) using public-domain (CC0) materials:
 - Poly Haven's `beige_wall_001` and `gray_pier` HDRI (<https://polyhaven.com>, <https://polyhaven.com/license>);
-- ambientCG's `Plastic018A`, `Plastic011`, `Metal028` and `Plaster002` (<https://ambientcg.com>,
+- ambientCG's `Plastic011`, `Metal028` and `Plaster002` (<https://ambientcg.com>,
   <https://docs.ambientcg.com/license/>).
+
+The TV in it is a royalty-free 3D model this project bought (*Vintage CRT TV 13in*); only the render is
+distributed, not the model, with the maker's marks it shows removed.
 
 ### pugixml - MIT
 

@@ -1,6 +1,6 @@
 """Locals Mode's room, built in Blender (4.5, Cycles) to match the POV shot of the EPITA Melee tournament video
-(2:41-2:59): a silver 14" CRT on a light grey table under a window, an orange can on the left, a GameCube and a
-bag of sweets on the right.
+(2:41-2:59): a 13" CRT (a bought model, see the TV section) on a light grey table under a window, an orange can on
+the left, a GameCube and a bag of sweets on the right.
 
 blender -b -P scene.py -- <pass> <out> <width> <height> <samples>
   pass: base         the room as lit, the CRT's glass dark (its reflections only)
@@ -24,7 +24,7 @@ CAM, HFOV_HALF, DIMS, WALL_YAW, WALL_DEPTH, HS = J[:6], J[6], J[7:11], J[11], J[
 # The solve's wall depth is loose (a long lens hardly shows depth); the TV stands against the wall, so the wall comes
 # forward and everything on it moves along its camera ray, landing where the shot shows it.
 OLD_WALL = float(WALL_DEPTH)
-WALL_DEPTH = float(os.environ.get("WALL_D", "0.47"))
+WALL_DEPTH = None  # set below from the TV's depth
 _c, _sn = math.cos(WALL_YAW), math.sin(WALL_YAW)
 
 
@@ -39,11 +39,18 @@ def remap_wall(s, y):
     return float(q[0] * _c - q[2] * _sn - WALL_DEPTH * _sn * _c), float(q[1])
 
 
-HS = [remap_wall(0.0, h)[1] for h in HS]
 FW, SW, SY, SX = DIMS
-FH = 0.355
-SH = SW * 0.75
-TABLE = -FH / 2  # the table top, TV space y
+CRT_MODEL = os.environ.get("CRT_MODEL", HERE + "../crt/Vintage_CRT_TV_13in/gltf/crt_tv.glb")
+CRT_TEX = os.environ.get("CRT_TEX", HERE + "../crt_clean/")
+# the model's own measures (metres): its screen faces' UV island, the screen's width, its front and back
+ISL_U0, ISL_U1, ISL_V0, ISL_V1 = 537 / 1024, 705 / 1024, 1 - 655 / 1024, 1 - 430 / 1024
+ISL_UV = (0.52128, 0.69315, 0.35876, 0.58029)  # the island's exact UV bounds: u runs down the screen, v across
+CRT_SCREEN_W, CRT_FRONT_Y, CRT_BACK_Y = float(os.environ.get("CRT_SCREEN_W", "0.2718")), -0.17394, 0.24585
+CRT_S = SW / CRT_SCREEN_W
+BODY_BACK = -CRT_S * (CRT_BACK_Y - CRT_FRONT_Y)
+TABLE = -0.18  # the table top, TV space y (set from the model below: the TV's feet)
+WALL_DEPTH = -BODY_BACK + float(os.environ.get("WALL_GAP", "0.015"))  # the TV's back just off the wall
+HS = [remap_wall(0.0, h)[1] for h in HS]
 
 
 def V(x, y, z):  # TV space -> Blender
@@ -182,21 +189,6 @@ def emission_material(name, color, strength):
     return m
 
 
-# The TV's silver plastic: a warm silver paint over plastic, faint orange peel, metallic flake, a little grime.
-silver = principled("silver", (0.52, 0.49, 0.41), rough=0.38, metal=0.55, spec=0.5, coat=0.15)
-add_noise_bump(silver, 900, 0.06)
-add_rough_variation(silver, 40, 0.33, 0.47)
-add_color_grime(silver, 6, (0.52, 0.49, 0.41), (0.45, 0.42, 0.35), 0.6)
-silver_dark = principled("silver_dark", (0.13, 0.125, 0.11), rough=0.5, metal=0.35)
-# the rear cabinet: a darker grey plastic than the silver front, as on many silver TVs of the time
-rear_grey = principled("rear_grey", (0.16, 0.152, 0.13), rough=0.55, metal=0.25)
-add_noise_bump(rear_grey, 600, 0.05)
-add_noise_bump(silver_dark, 700, 0.05)
-lip = principled("bezel_lip", (0.05, 0.05, 0.05), rough=0.55)
-button = principled("button", (0.46, 0.45, 0.42), rough=0.3, metal=0.6)
-button_dark = principled("button_dark", (0.02, 0.02, 0.02), rough=0.25)
-ir_window = principled("ir_window", (0.06, 0.01, 0.01), rough=0.08, spec=0.8)
-vent_black = principled("vent", (0.01, 0.01, 0.01), rough=0.9)
 # The CRT's glass: a grey-green phosphor face under a polished glass skin, a few smudges in its roughness.
 glass = principled("crt_glass", (0.018, 0.022, 0.020), rough=0.05, spec=0.6, coat=1.0)
 glass.node_tree.nodes["Principled BSDF"].inputs["Coat Roughness"].default_value = 0.02
@@ -382,15 +374,10 @@ def add_smudges(m, lo=0.03, hi=0.32, scale=5.0):
         nt.links.new(mr.outputs["Result"], b.inputs["Coat Roughness"])
 
 
-P018 = MODELS + "acg-plastic018a/Plastic018A_2K-JPG_"
 P011 = MODELS + "acg-plastic011/Plastic011_2K-JPG_"
 M028 = MODELS + "acg-metal028/Metal028_2K-JPG_"
 PL2 = MODELS + "acg-plaster002/Plaster002_2K-JPG_"
 BW = MODELS + "ph-beige-wall-001/beige_wall_001_"
-# the TV's silver: light grey textured ABS painted silver (Plastic018A's grain), worn and dusty
-make_pbr(silver, None, P018 + "Roughness.jpg", P018 + "NormalGL.jpg", 0.12, tint=(0.50, 0.475, 0.41),
-         rough_lo=0.30, rough_hi=0.50, metal=0.45, normal_strength=0.35, coat=0.08)
-add_dust(silver, 0.35, 30.0)
 make_pbr(wall_m, BW + "diff_2k.jpg", BW + "rough_2k.jpg", BW + "nor_gl_2k.jpg", 1.2, tint=(1.25, 1.50, 1.45),
          rough_lo=0.75, rough_hi=0.95, normal_strength=0.6, spec=0.3)
 add_dust(wall_m, 0.12, 3.0)
@@ -506,88 +493,100 @@ def curve(name, points, radius, mat, res=8):
 
 
 # ---- the TV --------------------------------------------------------------------------------------------------
-tv_parts = []
-FRONT_D = 0.15  # the front box's depth
-bezel = box("bezel", 0, 0, -FRONT_D / 2, FW, FH, FRONT_D, silver, bevel=0.014, segs=6)
-# the face is a touch convex: a slight bulge in the middle
-SW, SH = SW * 1.03, SH * 1.03
-opening = rounded_rect(SW, SH, 0.024)
-cutter = prism("opening_cut", [(x * 1.035 + SX, y * 1.045 + SY) for x, y in rounded_rect(SW, SH, 0.03)], 0.03, -0.08, scale1=0.90)
-boolean(bezel, cutter)
-tv_parts.append(bezel)
-# the dark lip round the glass, inside the opening
-lip_o = prism("lip", [(x * 1.004 + SX, y * 1.004 + SY) for x, y in opening], -0.010, -0.05, lip, scale1=0.95)
-lip_in = prism("lip_cut", [(x * 0.992 + SX, y * 0.992 + SY) for x, y in opening], 0.01, -0.07, scale1=0.95)
-boolean(lip_o, lip_in)
-tv_parts.append(lip_o)
-# seam between the face and the control strip under the screen
-seam_y = SY - SH / 2 - 0.028
-seam = box("seam", 0, seam_y, 0.0005, FW - 0.03, 0.0016, 0.003, vent_black)
-tv_parts.append(seam)
-# the controls: a round button left, five small, a dark IR window with the LED, two round jacks right
-by = seam_y - 0.022
-tv_parts.append(cylinder("btn_main", -0.115, by, 0.002, 0.0085, 0.006, "z", button, bevel=0.0015))
-tv_parts.append(cylinder("btn_ring", -0.115, by, 0.0005, 0.0105, 0.003, "z", vent_black))
-for i in range(5):
-    tv_parts.append(cylinder(f"btn{i}", -0.075 + i * 0.019, by, 0.0015, 0.0042, 0.004, "z", button, bevel=0.001))
-tv_parts.append(box("ir", 0.035, by, 0.001, 0.016, 0.009, 0.004, ir_window, bevel=0.002))
-tv_parts.append(cylinder("led", 0.035, by, 0.003, 0.0016, 0.002, "z", emission_material("led", (1.0, 0.05, 0.02), 4.0)))
-for i in range(2):
-    tv_parts.append(cylinder(f"jack{i}", 0.088 + i * 0.019, by + 0.002, 0.0015, 0.0075, 0.004, "z", button_dark))
-    tv_parts.append(cylinder(f"jackrim{i}", 0.088 + i * 0.019, by + 0.002, 0.0008, 0.0095, 0.003, "z", silver_dark))
-# side panels: a recessed rectangle with vent slots on each side of the front box
-# (the side is plain: the shot shows no recess there)
-# the tube's housing: a tapered hump behind the front box
+# A bought, royalty-free model of a 13" Trinitron (Vintage_CRT_TV_13in; not in this repo: CRT_MODEL points at its
+# glTF, CRT_TEX at its texture maps with the maker's marks painted out by debrand.py). Its raised SONY letters are
+# pressed flat, its screen faces (their own UV island) get the glass, and it is scaled so its screen is the solved one's
+# width, placed with the screen where the solve put it and its front face at the origin.
+bpy.ops.import_scene.gltf(filepath=CRT_MODEL)
+crt = [o for o in scene.objects if o.type == "MESH" and o.name.startswith("crt_tv")][0]
+crt.rotation_mode = "XYZ"
+crt.rotation_euler = (0, 0, 0)
+cme = crt.data
 bm = bmesh.new()
-BODY_BACK = -(WALL_DEPTH - 0.03)  # the back a few centimetres off the wall
-outline_f = rounded_rect(FW - 0.02, FH - 0.02, 0.035, 6)
-back_w, back_h = FW * 0.80, FH * 0.80
-outline_b = rounded_rect(back_w, back_h, 0.05, 6)
-a = [bm.verts.new(V(x, y, -FRONT_D + 0.002)) for x, y in outline_f]
-b = [bm.verts.new(V(x, y + (TABLE + back_h / 2 + 0.004) - 0.0, BODY_BACK)) for x, y in outline_b]
-n = len(a)
-bm.faces.new(a[::-1])
-bm.faces.new(b)
-for i in range(n):
-    bm.faces.new((a[i], a[(i + 1) % n], b[(i + 1) % n], b[i]))
-bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-hump = mesh_obj("hump", bm, silver)
-sub = hump.modifiers.new("bevel", "BEVEL")
-sub.width = 0.02
-sub.segments = 4
-for p in hump.data.polygons:
-    p.use_smooth = True
-tv_parts.append(hump)
-# the base: a slightly recessed foot so the TV doesn't sit as a sharp box on the table
+bm.from_mesh(cme)
+logo = []  # loose parts lying wholly in the box round the SONY under the screen
+seen = set()
+for v in bm.verts:
+    if v in seen:
+        continue
+    comp, stack = [], [v]
+    seen.add(v)
+    while stack:
+        x = stack.pop()
+        comp.append(x)
+        for e in x.link_edges:
+            w = e.other_vert(x)
+            if w not in seen:
+                seen.add(w)
+                stack.append(w)
+    if all(abs(p.co.x) < 0.024 and 0.045 < p.co.z < 0.058 and p.co.y < -0.1715 for p in comp):
+        logo += comp
+uvl = bm.loops.layers.uv.active
+# the letters sit in letter-shaped holes in the face: they are pressed flat into it instead, and take the face's own
+# texture mapping there (both fitted to the face round them), so they read as plain bezel
+logo_set = set(logo)
+near = [f for f in bm.faces if not any(v in logo_set for v in f.verts)
+        and all(abs(v.co.x) < 0.03 and 0.040 < v.co.z < 0.063 and v.co.y < -0.17 for v in f.verts)]
+pts = np.array([(l.vert.co.x, l.vert.co.z, 1.0) for f in near for l in f.loops])
+plane = np.linalg.lstsq(pts, np.array([l.vert.co.y for f in near for l in f.loops]), rcond=None)[0]
+uvfit = np.linalg.lstsq(pts, np.array([l[uvl].uv[:] for f in near for l in f.loops]), rcond=None)[0]
+for v in logo:
+    v.co.y = float(np.dot((v.co.x, v.co.z, 1.0), plane)) - 0.00002
+    for l in v.link_loops:
+        l[uvl].uv = tuple(np.dot((v.co.x, v.co.z, 1.0), uvfit))
+for f in {f for v in logo for f in v.link_faces}:
+    f.smooth = False
+bm.normal_update()
+scr_faces = []
+for f in bm.faces:
+    u = sum((l[uvl].uv for l in f.loops), Vector((0, 0))) / len(f.loops)
+    if ISL_U0 < u.x < ISL_U1 and ISL_V0 < u.y < ISL_V1:
+        f.material_index = 1
+        scr_faces.append(f)
+scr = np.array([v.co[:] for f in scr_faces for v in f.verts])
+bm.to_mesh(cme)
+bm.free()
+print("crt: flattened", len(logo), "logo verts from", len(near), "faces round them;", len(scr_faces), "screen faces; screen x", scr[:, 0].min(), scr[:, 0].max(),
+      "z", scr[:, 2].min(), scr[:, 2].max())
+assert len(logo) > 1000 and len(near) > 4 and 250 < len(scr_faces) < 400
+assert abs((scr[:, 0].max() - scr[:, 0].min()) - CRT_SCREEN_W) < 0.003
+crt_mat = cme.materials[0]
+nt = crt_mat.node_tree
+bsdf = nt.nodes["Principled BSDF"]
+for n in list(nt.nodes):
+    if n.type in ("TEX_IMAGE", "SEPARATE_COLOR", "NORMAL_MAP"):
+        nt.nodes.remove(n)
 
-# The glass: the tube's face, curved (a sphere of 0.9 m by 1.4 m radii, as a 14" tube is flatter across than tall),
-# set back in the opening. Its UVs are the tube's raster (u right, v up).
-GW, GH = SW * 1.04, SH * 1.04
-RX, RY = 0.60, 0.45
-bm = bmesh.new()
-NX, NY = 96, 72
-uv_layer = bm.loops.layers.uv.new("UVMap")
-grid = []
-for j in range(NY + 1):
-    row = []
-    for i in range(NX + 1):
-        u, v = i / NX, j / NY
-        x, y = (u - 0.5) * GW, (v - 0.5) * GH
-        bulge = (x * x) / (2 * RX) + (y * y) / (2 * RY)
-        row.append(bm.verts.new(V(x + SX, y + SY, -0.003 - bulge)))
-    grid.append(row)
-for j in range(NY):
-    for i in range(NX):
-        f = bm.faces.new((grid[j][i], grid[j][i + 1], grid[j + 1][i + 1], grid[j + 1][i]))
-        for loop, (di, dj) in zip(f.loops, ((0, 0), (1, 0), (1, 1), (0, 1))):
-            loop[uv_layer].uv = ((i + di) / NX, (j + dj) / NY)
-glass_o = mesh_obj("glass", bm, glass)
-for p in glass_o.data.polygons:
-    p.use_smooth = True
-# behind the glass: the tube's dark inside, so nothing shows through gaps
-tv_parts.append(box("tube_back", SX, SY, -0.10, GW, GH, 0.01, vent_black))
 
-# the whole TV sits as solved (its front face is the origin); the room is placed round it
+def crt_tex(name, socket, non_color=True):
+    t = nt.nodes.new("ShaderNodeTexImage")
+    t.image = bpy.data.images.load(CRT_TEX + f"crt_tv_{name}.png")
+    if non_color:
+        t.image.colorspace_settings.name = "Non-Color"
+    if socket == "Normal":
+        nm = nt.nodes.new("ShaderNodeNormalMap")
+        nt.links.new(t.outputs["Color"], nm.inputs["Color"])
+        nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
+    else:
+        nt.links.new(t.outputs["Color"], bsdf.inputs[socket])
+    return t
+
+
+crt_tex("BaseColor", "Base Color", non_color=False)
+crt_tex("Roughness", "Roughness")
+crt_tex("Metallic", "Metallic")
+crt_tex("Normal", "Normal")
+# its emissive map is test bars on the screen and the power LED: the screen faces are glass here, so only the LED shows
+crt_tex("Emissive", "Emission Color", non_color=False)
+bsdf.inputs["Emission Strength"].default_value = 2.0
+cme.materials.append(glass)
+sx, sz = (scr[:, 0].min() + scr[:, 0].max()) / 2, (scr[:, 2].min() + scr[:, 2].max()) / 2
+crt.scale = (CRT_S, CRT_S, CRT_S)
+crt.location = Vector((SX - CRT_S * sx, -CRT_S * CRT_FRONT_Y, SY - CRT_S * sz))
+TABLE = SY - CRT_S * sz  # its feet (the model's z 0) stand on the table
+glass_o = crt
+tv_parts = [crt]
+print("crt: scale", CRT_S, "table", TABLE, "back", BODY_BACK, "wall", WALL_DEPTH)
 
 # ---- the room ------------------------------------------------------------------------------------------------
 def wall_point(s, y, off=0.0):
@@ -800,26 +799,45 @@ if PASS == "screenlight":
             o.hide_render = True
     outside.hide_render = True
     bpy.data.objects["switch"].hide_render = True
-    bpy.data.objects["led"].hide_render = True
-    glass_o.data.materials[0] = screen_emit
+    bsdf.inputs["Emission Strength"].default_value = 0.0  # the TV's LED
+    glass_o.data.materials[1] = screen_emit
 elif PASS == "uv":
     m = bpy.data.materials.new("uv_emit")
     m.use_nodes = True
     nt = m.node_tree
     for n in list(nt.nodes):
         nt.nodes.remove(n)
+    # the island's UVs -> the tube's raster (u right, v up), the picture a little past the glass's edge (overscan)
     tc = nt.nodes.new("ShaderNodeTexCoord")
+    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+    nt.links.new(tc.outputs["UV"], sep.inputs["Vector"])
+    u0, u1, v0, v1 = ISL_UV
+    OVERSCAN = 1.035
+
+    def lin(src, a, b):  # (src - a) / (b - a), shrunk about 0.5 by the overscan
+        m1 = nt.nodes.new("ShaderNodeMath")
+        m1.operation = "MULTIPLY_ADD"
+        m1.inputs[1].default_value = 1.0 / ((b - a) * OVERSCAN)
+        m1.inputs[2].default_value = 0.5 - (a + b) / 2 / ((b - a) * OVERSCAN)
+        nt.links.new(src, m1.inputs[0])
+        return m1.outputs[0]
+    comb = nt.nodes.new("ShaderNodeCombineXYZ")
+    nt.links.new(lin(sep.outputs["Y"], v0, v1), comb.inputs["X"])
+    nt.links.new(lin(sep.outputs["X"], u1, u0), comb.inputs["Y"])
     e = nt.nodes.new("ShaderNodeEmission")
     o = nt.nodes.new("ShaderNodeOutputMaterial")
-    nt.links.new(tc.outputs["UV"], e.inputs["Color"])
+    nt.links.new(comb.outputs["Vector"], e.inputs["Color"])
     nt.links.new(e.outputs["Emission"], o.inputs["Surface"])
-    glass_o.data.materials[0] = m
+    hold = bpy.data.materials.new("hold")
+    hold.use_nodes = True
+    hn = hold.node_tree
+    for n in list(hn.nodes):
+        hn.nodes.remove(n)
+    hn.links.new(hn.nodes.new("ShaderNodeHoldout").outputs[0], hn.nodes.new("ShaderNodeOutputMaterial").inputs["Surface"])
+    glass_o.data.materials[0] = hold
+    glass_o.data.materials[1] = m
     for ob in everything:
-        if ob is glass_o:
-            continue
-        if ob.name in [p.name for p in tv_parts]:
-            ob.is_holdout = True
-        else:
+        if ob is not glass_o:
             ob.hide_render = True
     for ob in scene.objects:
         if ob.type == "LIGHT":
