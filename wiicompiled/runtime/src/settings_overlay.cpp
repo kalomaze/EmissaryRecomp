@@ -115,6 +115,15 @@ float g_resolutionScale = RuntimeConfigFile::ResolutionMultiplier(2.25f);  // ma
 int g_audioVolumePercent = static_cast<int>(std::lround(RuntimeConfigFile::AudioVolume(1.0f) * 100.0f));
 bool g_audioMuted = RuntimeConfigFile::AudioMuted(false);
 int32_t g_muteHotkey = RuntimeConfigFile::MuteHotkey(SDL_SCANCODE_BACKSLASH);
+
+// Mute on or off, kept in Config.toml, and the log says what changed it: the menu's row or the shortcut key (Brawl
+// Online's board, 2026-12-12: players found Mute on without having set it; it is kept, so it stays on at every start).
+void SetAudioMutedBy(bool muted, const char* by) {
+    g_audioMuted = muted;
+    AudioBackend::Instance().SetMuted(muted);
+    RuntimeConfigFile::SetAudioMuted(muted);
+    RT_LOGF(RT_TAG_AUDIO, "Mute %s (%s)\n", muted ? "on" : "off", by);
+}
 bool g_audioMixWorker = RuntimeConfigFile::AudioMixWorkerEnabled(true);
 int g_frameInterpolationMode = [] {
     switch (RuntimeConfigFile::FrameInterpolationFps(0)) {
@@ -1113,8 +1122,7 @@ void DrawAudioSettings() {
     // Brawl (Mario Kart Wii's), so they did nothing (settings_menu.inc AudioRows).
     const float labelColumn = ImGui::GetCursorPosX() + ImGui::CalcItemWidth();
     if (ImGui::Checkbox("Mute", &g_audioMuted)) {
-        AudioBackend::Instance().SetMuted(g_audioMuted);
-        RuntimeConfigFile::SetAudioMuted(g_audioMuted);
+        SetAudioMutedBy(g_audioMuted, "the options menu");
     }
     ImGui::SameLine();
     DrawKeyBinding("Mute shortcut", g_muteHotkey, RebindKind::MuteHotkey, 0,
@@ -2223,23 +2231,56 @@ bool IsToggleKey(const SDL_Event& event, SDL_Scancode code) {
     return event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.scancode == code;
 }
 
-// Escape plays a button: a port's keyboard bindings use it, or (Brawl Online) Dolphin's controls do.
-bool EscapeIsAGameKey() {
+#if MKW_BRAWL_ONLINE_CORE
+// The word Dolphin's Controllers settings name `code` by in GCPadNew.ini (DirectInput's key names, InputCommon
+// DInput/NamedKeys.h: `BACKSLASH`, `RETURN`, `F5`), or "" when it isn't one of the keys known here.
+std::string DolphinKeyName(SDL_Scancode code) {
+    switch (code) {
+    case SDL_SCANCODE_BACKSLASH: return "BACKSLASH";
+    case SDL_SCANCODE_NONUSBACKSLASH: return "OEM_102";
+    case SDL_SCANCODE_LEFTBRACKET: return "LBRACKET";
+    case SDL_SCANCODE_RIGHTBRACKET: return "RBRACKET";
+    case SDL_SCANCODE_APOSTROPHE: return "APOSTROPHE";
+    case SDL_SCANCODE_GRAVE: return "GRAVE";
+    case SDL_SCANCODE_COMMA: return "COMMA";
+    case SDL_SCANCODE_PERIOD: return "PERIOD";
+    case SDL_SCANCODE_SLASH: return "SLASH";
+    case SDL_SCANCODE_MINUS: return "MINUS";
+    case SDL_SCANCODE_EQUALS: return "EQUALS";
+    case SDL_SCANCODE_SEMICOLON: return "SEMICOLON";
+    default: break;
+    }
+    // Letters, digits, F1-F12, Escape, Return, Space, Tab, Backspace: SDL's name in capitals ("Return" = RETURN).
+    std::string name;
+    const char* sdl = SDL_GetScancodeName(code);
+    for (const char* c = sdl; c != nullptr && *c != '\0'; ++c) {
+        if (!std::isalnum(static_cast<unsigned char>(*c))) return "";
+        name += static_cast<char>(std::toupper(static_cast<unsigned char>(*c)));
+    }
+    return name;
+}
+#endif
+
+// `code` plays a button: a port's keyboard bindings use it, or (Brawl Online) Dolphin's controls do.
+bool KeyIsAGameKey(SDL_Scancode code) {
     for (u32 port = 0; port < PAD_MAX_CONTROLLERS; ++port) {
         u32 count = 0;
         const PADKeyButtonBinding* keys = PADGetKeyButtonBindings(port, &count);
         if (keys == nullptr) continue;  // the keyboard doesn't play this port
         for (u32 i = 0; i < count; ++i)
-            if (keys[i].scancode == SDL_SCANCODE_ESCAPE) return true;
+            if (keys[i].scancode == code) return true;
         const PADKeyAxisBinding* axes = PADGetKeyAxisBindings(port, &count);
         for (u32 i = 0; axes != nullptr && i < count; ++i)
-            if (axes[i].scancode == SDL_SCANCODE_ESCAPE) return true;
+            if (axes[i].scancode == code) return true;
     }
 #if MKW_BRAWL_ONLINE_CORE
-    if (BrawlOnlineCore::DolphinControlsUseKey("ESCAPE")) return true;
+    const std::string name = DolphinKeyName(code);
+    if (!name.empty() && BrawlOnlineCore::DolphinControlsUseKey(name.c_str())) return true;
 #endif
     return false;
 }
+
+bool EscapeIsAGameKey() { return KeyIsAGameKey(SDL_SCANCODE_ESCAPE); }
 
 bool IsMouseActivity(const SDL_Event& event) {
     switch (event.type) {
@@ -2387,11 +2428,16 @@ void HandleEvents(const AuroraEvent* events) noexcept {
         // Keys typed into Brawl Online's chat box are not hotkeys.
         if (BrawlOnlineCore::UiBlocksInput() && ev->sdl.type == SDL_EVENT_KEY_DOWN) continue;
 #endif
+        // The Mute shortcut (the backslash key by default, right above Enter, a keyboard's START) is no shortcut while
+        // the same key plays a button, as Escape below; and it says what it did on screen, in the words of the menu's
+        // Audio label: Mute is kept, so pressed by mistake it left the game silent at every start after, with nothing
+        // to say why (Brawl Online's board, 2026-12-12).
         if (!g_rebind.active && g_muteHotkey != PAD_KEY_INVALID &&
-            IsToggleKey(ev->sdl, static_cast<SDL_Scancode>(g_muteHotkey))) {
-            g_audioMuted = !g_audioMuted;
-            AudioBackend::Instance().SetMuted(g_audioMuted);
-            RuntimeConfigFile::SetAudioMuted(g_audioMuted);
+            IsToggleKey(ev->sdl, static_cast<SDL_Scancode>(g_muteHotkey)) &&
+            !KeyIsAGameKey(static_cast<SDL_Scancode>(g_muteHotkey))) {
+            SetAudioMutedBy(!g_audioMuted, (std::string(KeyBindingName(g_muteHotkey)) + " key").c_str());
+            g_notice = g_audioMuted ? "Audio: Muted" : "Audio: " + std::to_string(g_audioVolumePercent) + "%";
+            g_noticeFrames = 60 * 3;
         }
         // Escape opens the options menu, as a PC game's Escape does (Sarah's board, card 797); open, it is the menu's
         // Back (MK::ReadNav), which closes it from the tabs. It closes the quit prompt and a controller's mapping wizard

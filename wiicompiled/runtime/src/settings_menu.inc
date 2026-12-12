@@ -194,9 +194,7 @@ void AudioRows(std::vector<MenuRow>& rows) {
     VolumeRow(rows, "Master volume", g_audioVolumePercent, [](float v) { AudioBackend::Instance().SetMasterVolume(v); },
               RuntimeConfigFile::SetAudioVolume);
     rows.push_back({"Mute", OnOff(g_audioMuted), std::string("Also on the ") + KeyBindingName(g_muteHotkey) + " key.", [](int) {
-                        g_audioMuted = !g_audioMuted;
-                        AudioBackend::Instance().SetMuted(g_audioMuted);
-                        RuntimeConfigFile::SetAudioMuted(g_audioMuted);
+                        SetAudioMutedBy(!g_audioMuted, "the options menu");
                     }});
 }
 
