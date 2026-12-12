@@ -67,6 +67,9 @@ void OpenFolder(const std::filesystem::path& folder) {
 
 // ---- the rows of each tab ----
 void GraphicsRows(std::vector<MenuRow>& rows) {
+    // Most used first: the first 8 rows show without scrolling. Display, Quality, Resolution and Frame rate (with V-Sync,
+    // which follows it) are what most players change; picture adjustments and the rows for a GPU that draws the game
+    // wrong come last.
     static constexpr const char* kModes[] = {"WINDOW", "BORDERLESS", "FULLSCREEN"};
     g_displayMode = static_cast<int>(aurora_get_display_mode());
     rows.push_back({"Display", kModes[std::clamp(g_displayMode, 0, 2)], "F11 also switches between a window and fullscreen.",
@@ -88,15 +91,6 @@ void GraphicsRows(std::vector<MenuRow>& rows) {
                         while (IsHighFrameRateMode() && IsHighResolutionScale(kResolutions[static_cast<size_t>(i)].scale));
                         SetResolutionScale(kResolutions[static_cast<size_t>(i)].scale);
                     }});
-    AntiAliasingRows(rows);
-    const DisplaySettings::Settings display = DisplaySettings::Latest();
-    int aspect = 0;
-    for (size_t i = 0; i < kAspects.size(); ++i) if (kAspects[i].mode == display.aspect) aspect = static_cast<int>(i);
-    const bool restart = DisplaySettings::AspectNeedsRestart(display.aspect);
-    rows.push_back({"Aspect ratio", kAspects[static_cast<size_t>(aspect)].label,
-                    restart ? "Switching between 4:3 and widescreen takes effect after a restart."
-                            : "Fill Window uses the whole screen, ultrawide included (up to 32:9): more of the stage to the sides, the HUD kept in the middle 16:9, never stretched.",
-                    [aspect](int step) { SetAspectMode(kAspects[static_cast<size_t>(Cycle(aspect, step, static_cast<int>(kAspects.size())))].mode); }});
     static constexpr const char* kFps[] = {"60 FPS", "120 FPS", "180 FPS", "240 FPS"};
     rows.push_back({"Frame rate", kFps[g_frameInterpolationMode],
                     "Above 60 adds frames in between for screens faster than 60 Hz (experimental). The game itself runs at 60.",
@@ -122,17 +116,26 @@ void GraphicsRows(std::vector<MenuRow>& rows) {
                         }});
     }
     VSyncRow(rows);
+    const DisplaySettings::Settings display = DisplaySettings::Latest();
+    int aspect = 0;
+    for (size_t i = 0; i < kAspects.size(); ++i) if (kAspects[i].mode == display.aspect) aspect = static_cast<int>(i);
+    const bool restart = DisplaySettings::AspectNeedsRestart(display.aspect);
+    rows.push_back({"Aspect ratio", kAspects[static_cast<size_t>(aspect)].label,
+                    restart ? "Switching between 4:3 and widescreen takes effect after a restart."
+                            : "Fill Window uses the whole screen, ultrawide included (up to 32:9): more of the stage to the sides, the HUD kept in the middle 16:9, never stretched.",
+                    [aspect](int step) { SetAspectMode(kAspects[static_cast<size_t>(Cycle(aspect, step, static_cast<int>(kAspects.size())))].mode); }});
+    AntiAliasingRows(rows);
     const bool bloom = (g_disabledPostProcessingPaths & 0x10u) == 0;
     rows.push_back({"Bloom", OnOff(bloom), "The glow around bright light. Applies from the next scene.", [bloom](int) {
                         g_disabledPostProcessingPaths = bloom ? (g_disabledPostProcessingPaths | 0x10u) : (g_disabledPostProcessingPaths & ~0x10u);
                         RuntimeGameGraphicsOptions::SetDisabledPostProcessingPaths(g_disabledPostProcessingPaths);
                         RuntimeConfigFile::SetDisabledPostProcessingPaths(g_disabledPostProcessingPaths);
                     }});
-    PictureRows(rows);
     rows.push_back({"Show FPS", OnOff(g_showFps), "Frames per second in the corner.", [](int) {
                         g_showFps = !g_showFps;
                         RuntimeConfigFile::SetShowFps(g_showFps);
                     }});
+    PictureRows(rows);
     rows.push_back({"Hide first-time shader hitches", OnOff(g_skipUnreadyPipelines),
                     "Skips a draw for a frame while its shader is still being built, instead of pausing.", [](int) {
                         g_skipUnreadyPipelines = !g_skipUnreadyPipelines;
@@ -211,6 +214,16 @@ void ControlsRows(std::vector<MenuRow>& rows) {
     // Brawl Online, a port Dolphin's Controllers settings play: their device ("DInput/0/Keyboard Mouse").
     const bool dolphinPort = BrawlOnlineCore::DolphinControlsActive() && BrawlOnlineCore::DolphinControlsSiDevice(static_cast<int>(port)) == 6;
     if (dolphinPort) playerHint = "Controller on this port: " + BrawlOnlineCore::DolphinControlsDevice(static_cast<int>(port)) + ".";
+    // The controls set up in Dolphin, and Dolphin's own window to change them over the game. First: it is where a
+    // Brawl Online player sets up their controllers.
+    if (BrawlOnlineCore::DolphinControllersAvailable()) {
+        const bool showing = BrawlOnlineCore::DolphinControllersShowing();
+        rows.push_back({"Controllers", "OPEN", "",
+                        [](int step) {
+                            if (step == 0) BrawlOnlineCore::OpenDolphinControllers();
+                        },
+                        !showing});
+    }
 #endif
     rows.push_back({"Player", "PLAYER " + std::to_string(port + 1), playerHint,
                     [](int step) { g_controllerPort = Cycle(g_controllerPort, step, PAD_MAX_CONTROLLERS); }});
@@ -225,15 +238,6 @@ void ControlsRows(std::vector<MenuRow>& rows) {
                         }
                     }});
 #if MKW_BRAWL_ONLINE_CORE
-    // Brawl Online: the controls set up in Dolphin, and Dolphin's own window to change them over the game.
-    if (BrawlOnlineCore::DolphinControllersAvailable()) {
-        const bool showing = BrawlOnlineCore::DolphinControllersShowing();
-        rows.push_back({"Controllers", "OPEN", "",
-                        [](int step) {
-                            if (step == 0) BrawlOnlineCore::OpenDolphinControllers();
-                        },
-                        !showing});
-    }
     if (dolphinPort) {
         // Dolphin's settings play this port: the runtime's own keys and buttons below would do nothing.
         WiiRemotesRow(rows);
