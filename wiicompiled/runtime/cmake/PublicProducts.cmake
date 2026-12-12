@@ -131,7 +131,10 @@ if(BRAWL_ONLINE_ROOT)
         # locals_mode.h).
         "${MKW_RUNTIME_SOURCE_DIR}/assets/brawl_online/locals_room.png"
         "${MKW_RUNTIME_SOURCE_DIR}/assets/brawl_online/locals_light.png"
-        "${MKW_RUNTIME_SOURCE_DIR}/assets/brawl_online/locals_glass.png")
+        "${MKW_RUNTIME_SOURCE_DIR}/assets/brawl_online/locals_glass.png"
+        # Its crowd: a tournament recording's audio, 5 s to 9:20, faded out at the end and in at the start so it
+        # loops, at about -17 LUFS (Ogg Vorbis q2). Without it Locals Mode plays silent.
+        "${MKW_RUNTIME_SOURCE_DIR}/assets/brawl_online/locals_crowd.ogg")
 endif()
 mkw_configure_object_target(mkw_runtime_common)
 target_compile_features(mkw_runtime_common PRIVATE cxx_std_20)
