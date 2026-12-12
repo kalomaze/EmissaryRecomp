@@ -256,13 +256,16 @@ void set_texture_anisotropy(uint16_t value) noexcept;
 uint16_t texture_anisotropy() noexcept;
 // Display-only adjustments of the game picture in the present pass (draw_present_picture). Sharpening 0..1
 // (contrast-adaptive); brightness, contrast and vibrance 1 = as the game draws it.
+// crt: the CRT filter (draw_present_picture's CRT pipeline), 0 off, 1 a consumer TV on the Wii's AV cable, 2 a studio
+// monitor on component; it takes the place of sharpening.
 struct PictureAdjust {
   float sharpening = 0.f;
   float brightness = 1.f;
   float contrast = 1.f;
   float vibrance = 1.f;
+  uint32_t crt = 0;
   bool neutral() const noexcept {
-    return sharpening <= 0.f && brightness == 1.f && contrast == 1.f && vibrance == 1.f;
+    return sharpening <= 0.f && brightness == 1.f && contrast == 1.f && vibrance == 1.f && crt == 0;
   }
 };
 void set_picture_adjust(const PictureAdjust& adjust) noexcept;

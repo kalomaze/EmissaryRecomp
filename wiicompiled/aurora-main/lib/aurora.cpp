@@ -2695,8 +2695,17 @@ void aurora_set_texture_anisotropy(uint32_t maxAnisotropy) {
 }
 uint32_t aurora_get_texture_anisotropy() { return aurora::gpu::texture_anisotropy(); }
 void aurora_set_picture_adjustments(float sharpening, float brightness, float contrast, float vibrance) {
-  aurora::gpu::set_picture_adjust({.sharpening = sharpening, .brightness = brightness, .contrast = contrast,
-                                   .vibrance = vibrance});
+  aurora::gpu::PictureAdjust adjust = aurora::gpu::picture_adjust();
+  adjust.sharpening = sharpening;
+  adjust.brightness = brightness;
+  adjust.contrast = contrast;
+  adjust.vibrance = vibrance;
+  aurora::gpu::set_picture_adjust(adjust);
+}
+void aurora_set_crt_filter(uint32_t mode) {
+  aurora::gpu::PictureAdjust adjust = aurora::gpu::picture_adjust();
+  adjust.crt = mode <= 2 ? mode : 0;
+  aurora::gpu::set_picture_adjust(adjust);
 }
 namespace aurora::gx { extern std::atomic<bool> g_pacingExempt; }
 void aurora_set_frame_pacing_exempt(bool exempt) { aurora::gx::g_pacingExempt.store(exempt, std::memory_order_release); }

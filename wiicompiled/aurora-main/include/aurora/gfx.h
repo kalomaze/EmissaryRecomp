@@ -157,6 +157,10 @@ uint32_t aurora_get_texture_anisotropy();
 // Display only: the game picture as it is presented (not the menus over it). Sharpening 0..1 (contrast-adaptive);
 // brightness, contrast and vibrance 1 = as the game draws it.
 void aurora_set_picture_adjustments(float sharpening, float brightness, float contrast, float vibrance);
+// Display only: the CRT filter over the game picture, 0 off, 1 a consumer TV on the Wii's AV cable (480i composite:
+// slot mask, soft colour, curved glass), 2 a studio monitor on component (480p: aperture grille, scan lines). The
+// player's brightness, contrast and vibrance still apply; sharpening does not while it is on.
+void aurora_set_crt_filter(uint32_t mode);
 uint32_t aurora_get_frame_interpolation_fps();
 
 // Newly encountered GX pipelines compile on the bounded worker queue. Draws whose pipeline is not

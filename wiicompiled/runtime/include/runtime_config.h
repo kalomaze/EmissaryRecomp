@@ -56,6 +56,7 @@ struct RuntimeUserConfig {
     std::optional<int32_t> brightness;    // [video] brightness, contrast, vibrance: -50..50, 0 = as the game draws it
     std::optional<int32_t> contrast;
     std::optional<int32_t> vibrance;
+    std::optional<uint32_t> crt;          // [video] crt = "off", "tv" or "pvm": the CRT filter, display only
     std::optional<uint32_t> disabledPostProcessingPaths;
     std::optional<float> audioVolume;
     std::optional<float> audioMusicVolume;
@@ -506,6 +507,11 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.brightness = readAdjust("brightness");
     config.contrast = readAdjust("contrast");
     config.vibrance = readAdjust("vibrance");
+    if (auto value = FindConfigValue<std::string>(document, "video", "crt")) {
+        if (*value == "off") config.crt = 0u;
+        else if (*value == "tv") config.crt = 1u;
+        else if (*value == "pvm") config.crt = 2u;
+    }
     config.textureReplacements = FindConfigValue<bool>(document, "video", "texture_replacements");
     config.textureDumps = FindConfigValue<bool>(document, "video", "texture_dumps");
     if (auto value = FindConfigUint(document, "video", "disabled_post_processing_paths");
@@ -878,6 +884,15 @@ inline bool SetContrast(int32_t value) {
 inline bool SetVibrance(int32_t value) {
     Mutable().vibrance = value;
     return WriteSetting("video", "vibrance", std::to_string(value));
+}
+
+// The CRT filter (display only): 0 off, 1 a consumer TV, 2 a studio monitor (PVM).
+inline uint32_t Crt(uint32_t fallback = 0) { return Get().crt.value_or(fallback); }
+inline bool SetCrt(uint32_t value) {
+    static constexpr const char* kNames[] = {"off", "tv", "pvm"};
+    value = value <= 2 ? value : 0;
+    Mutable().crt = value;
+    return WriteSetting("video", "crt", FormatString(kNames[value]));
 }
 
 // Whether the player (or an earlier start) has chosen how the game looks: no resolution, anti-aliasing or

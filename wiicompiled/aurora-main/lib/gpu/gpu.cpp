@@ -58,6 +58,7 @@ TextureWithSampler g_frameBufferResolved;
 TextureWithSampler g_depthBuffer;
 GraphicsPipeline g_CopyPipeline;
 GraphicsPipeline g_PicturePipeline;  // draw_present_picture: the copy with the picture adjustments
+GraphicsPipeline g_CrtPipeline;      // draw_present_picture with a CRT filter on (PictureAdjust::crt)
 bool g_bcTexturesSupported = false;
 bool g_safeVertexFetch = false;
 uint32_t g_shaderDebug = 0;
@@ -1107,6 +1108,131 @@ static void create_copy_pipeline() {
   SDL_GPUGraphicsPipelineCreateInfo pictureInfo = info;
   pictureInfo.fragment_shader = pictureFragment->handle;
   g_PicturePipeline = create_graphics_pipeline(pictureInfo, "Picture adjust pipeline");
+
+  // The CRT filter: the picture as a cathode-ray tube would show it, in one pass at the screen's own pixels. The
+  // same steps as the CRT shaders thought closest to a real tube (crt-guest-advanced, CRT-Royale, Sony Megatron,
+  // Lottes), in the order the signal meets them:
+  //  1. The video signal's bandwidth, in the game's gamma space (the cable carries the gamma-encoded picture): each
+  //     scan line is the picture filtered across, luma and chroma (YIQ) apart. Mode 1, a consumer TV on the Wii's
+  //     own AV cable (composite, 480i): luma a little soft, colour much softer (its colour bleed). Mode 2, a studio
+  //     monitor (PVM) on component, 480p: sharp, the same for every channel.
+  //  2. The tube's gamma (2.4) to light.
+  //  3. The electron beam: each line a Gaussian whose width grows with its brightness (brighter lines bloom into
+  //     the dark gap, darker ones stay thin), its light kept (energy-normalized), so a flat field stays as bright.
+  //     On the TV the beam is wide (480i's fields interleave: lines barely show); on the monitor the gaps show.
+  //  4. The phosphor mask at the screen's pixels: a slot mask on the TV, an aperture grille on the monitor; RGB
+  //     triads 3 pixels wide on a picture 1300 pixels tall or more, magenta/green pairs 2 wide below that. The
+  //     light the mask takes is given back (a boost by its mean) and what passes white spills into the other
+  //     channels, as a bright phosphor glows over its neighbours.
+  //  5. The TV's glass: gently curved, rounded corners, a little darker toward them. The monitor stays flat.
+  //  6. The screen's gamma (2.2) back, then the player's brightness, contrast and vibrance (sharpening is off).
+  // The number of scan lines is the game's own (480; fewer when it renders below 480 lines); on a screen with
+  // under 3 pixels a line, thin lines would beat against the pixel rows, so the beam stays wider there.
+  shader::Interface crtFs{
+      .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
+      .uniforms = {{"crt", "vec4 mode; vec4 view; vec4 adjust;"}},
+      .textures = {{"efb_texture"}},
+      .varyings = {{"vec2", "uv"}},
+  };
+  constexpr std::string_view crtBody = R"(
+  bool tv = crt.mode.x < 1.5;
+  float lines = crt.mode.y;
+  float cols = crt.mode.z;
+  vec2 view = crt.view.xy;
+  vec2 texel = crt.view.zw;
+  vec2 uv = vin.uv;
+  float edge = 1.0;
+  if (tv) {
+    vec2 c = uv * 2.0 - vec2(1.0);
+    c = c * (vec2(1.0) + vec2(0.030, 0.045) * c.yx * c.yx);
+    uv = c * 0.5 + vec2(0.5);
+    vec2 hv = view * 0.5;
+    float radius = 0.035 * view.y;
+    vec2 q = abs(c) * hv - (hv - vec2(radius));
+    float dist = length(max(q, vec2(0.0))) - radius;
+    float v = dot(c * c, vec2(0.5));
+    edge = clamp(0.5 - dist, 0.0, 1.0) * (1.0 - 0.18 * v * v);
+  }
+  float y = uv.y * lines - 0.5;
+  float base = floor(y);
+  float f = y - base;
+  float dx = 1.0 / cols;
+  float sub = 0.25 / lines;
+  float sigY = sel(0.35, 0.60, tv);
+  float sigC = sel(0.35, 1.70, tv);
+  float reach = sel(1.0, 3.0, tv);
+  float density = view.y / lines;
+  float sMax = sel(0.34, 0.60, tv);
+  float sMin = mix(sMax, sel(0.18, 0.42, tv), clamp((density - 1.5) / 1.5, 0.0, 1.0));
+  vec3 light = vec3(0.0);
+  for (int j = 0; j < 2; j++) {
+    float vy = clamp((base + float(j) + 0.5) / lines, 0.5 * texel.y, 1.0 - 0.5 * texel.y);
+    float accY = 0.0;
+    vec2 accC = vec2(0.0);
+    float wy = 0.0;
+    float wc = 0.0;
+    for (int k = -3; k <= 3; k++) {
+      float t = float(k);
+      if (abs(t) > reach) {
+        continue;
+      }
+      float gy = exp2(-0.7213 * t * t / (sigY * sigY));
+      float gc = exp2(-0.7213 * t * t / (sigC * sigC));
+      float px = clamp(uv.x + t * dx, 0.5 * texel.x, 1.0 - 0.5 * texel.x);
+      vec3 s = 0.5 * (SAMPLE(efb_texture, vec2(px, max(vy - sub, 0.5 * texel.y))).rgb +
+                      SAMPLE(efb_texture, vec2(px, min(vy + sub, 1.0 - 0.5 * texel.y))).rgb);
+      accY = accY + gy * dot(s, vec3(0.299, 0.587, 0.114));
+      accC = accC + gc * vec2(dot(s, vec3(0.596, -0.274, -0.322)), dot(s, vec3(0.211, -0.523, 0.312)));
+      wy = wy + gy;
+      wc = wc + gc;
+    }
+    float lum = accY / wy;
+    vec2 iq = accC / wc;
+    vec3 rgb = vec3(lum + 0.956 * iq.x + 0.621 * iq.y, lum - 0.272 * iq.x - 0.647 * iq.y,
+                    lum - 1.106 * iq.x + 1.703 * iq.y);
+    vec3 lin = pow(clamp(rgb, vec3(0.0), vec3(1.0)), vec3(2.4));
+    float d = sel(f, 1.0 - f, j == 1);
+    vec3 sigma = mix(vec3(sMin), vec3(sMax), sqrt(lin));
+    light = light + lin * exp2(vec3(-0.7213 * d * d) / (sigma * sigma)) / (sigma * 2.5066);
+  }
+  float px = floor(frag_pos.x);
+  float py = floor(frag_pos.y);
+  bool fine = view.y < 1300.0;
+  float period = sel(3.0, 2.0, fine);
+  float phase = px - period * floor(px / period);
+  vec3 pattern = sel(sel(sel(vec3(0.0, 0.0, 1.0), vec3(0.0, 1.0, 0.0), phase < 1.5), vec3(1.0, 0.0, 0.0), phase < 0.5),
+                     sel(vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 1.0), phase < 0.5), fine);
+  float patternMean = sel(1.0 / 3.0, 0.5, fine);
+  if (tv) {
+    float rows = sel(4.0, 3.0, fine);
+    float triad = floor(px / period);
+    float shift = (triad - 2.0 * floor(triad * 0.5)) * floor(rows * 0.5);
+    float row = (py + shift) - rows * floor((py + shift) / rows);
+    pattern = sel(pattern, vec3(0.0), row < 0.5);
+    patternMean = patternMean * (rows - 1.0) / rows;
+  }
+  float strength = sel(0.45, 0.30, tv);
+  vec3 m = mix(vec3(1.0), pattern, strength);
+  vec3 color = light * m / mix(1.0, patternMean, strength);
+  vec3 over = max(color - vec3(1.0), vec3(0.0));
+  color = min(color, vec3(1.0));
+  color = min(color + vec3(0.2 * (over.r + over.g + over.b)), vec3(1.0));
+  color = pow(color, vec3(1.0 / 2.2)) * edge;
+  color = color * crt.adjust.x;
+  color = (color - vec3(0.5)) * crt.adjust.y + vec3(0.5);
+  float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
+  float saturation = clamp(max(color.r, max(color.g, color.b)) - min(color.r, min(color.g, color.b)), 0.0, 1.0);
+  float vibrance = crt.adjust.z - 1.0;
+  float amount = sel(1.0 + vibrance * (1.0 - saturation), 1.0 + vibrance, vibrance < 0.0);
+  color = mix(vec3(luma), color, amount);
+  out_color = vec4(clamp(color, vec3(0.0), vec3(1.0)), 1.0);)";
+  const auto crtFragment = shader::create(crtFs, {}, crtBody, "CRT filter fragment");
+  if (!crtFragment) {
+    return;
+  }
+  SDL_GPUGraphicsPipelineCreateInfo crtInfo = info;
+  crtInfo.fragment_shader = crtFragment->handle;
+  g_CrtPipeline = create_graphics_pipeline(crtInfo, "CRT filter pipeline");
 }
 
 void draw_copy(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Texture& source, const Sampler& sampler) {
@@ -1125,6 +1251,26 @@ void draw_present_picture(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, co
   const PictureAdjust adjust = picture_adjust();
   if (adjust.neutral() || !g_PicturePipeline || !source || !sampler || width < 1.f || height < 1.f) {
     draw_copy(cmd, pass, source, sampler);
+    return;
+  }
+  if (adjust.crt != 0 && g_CrtPipeline) {
+    const float sourceWidth = static_cast<float>(std::max<uint32_t>(source->width, 1));
+    const float sourceHeight = static_cast<float>(std::max<uint32_t>(source->height, 1));
+    const float lines = std::min(sourceHeight, 480.f);
+    struct {
+      float mode[4];
+      float view[4];
+      float adjust[4];
+    } crt{
+        {adjust.crt == 1 ? 1.f : 2.f, lines, lines * sourceWidth / sourceHeight, 0.f},
+        {width, height, 1.f / sourceWidth, 1.f / sourceHeight},
+        {adjust.brightness, adjust.contrast, adjust.vibrance, 0.f},
+    };
+    SDL_BindGPUGraphicsPipeline(pass, g_CrtPipeline->handle);
+    SDL_PushGPUFragmentUniformData(cmd, 0, &crt, sizeof(crt));
+    const SDL_GPUTextureSamplerBinding binding{.texture = source->handle, .sampler = sampler->handle};
+    SDL_BindGPUFragmentSamplers(pass, 0, &binding, 1);
+    SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
     return;
   }
   struct {
@@ -1551,6 +1697,7 @@ void shutdown() {
   }
   g_CopyPipeline = {};
   g_PicturePipeline = {};
+  g_CrtPipeline = {};
   g_frameBuffer = {};
   g_frameBufferResolved = {};
   g_depthBuffer = {};
