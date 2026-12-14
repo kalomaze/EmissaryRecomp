@@ -63,6 +63,9 @@ extern "C" {
 
 #define GX_LOAD_AURORA_INVALIDATE_TEX_ALL 0x0035
 
+// Host-only draw ownership: u8 fighter flag, then f32 view-space distance.
+#define GX_LOAD_AURORA_OUTLINE_CHARACTER 0x0036
+void GXSetOutlineCharacter(BOOL character, f32 distance);
 
 /*
  * Debug marker stuff

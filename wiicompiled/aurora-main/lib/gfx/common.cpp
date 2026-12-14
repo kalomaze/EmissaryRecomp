@@ -2,6 +2,7 @@
 #include "../gx/shader_info.hpp"
 
 #include "clear.hpp"
+#include "outline.hpp"
 #include "depth_peek.hpp"
 #include "efb_ram_copy.hpp"
 #include "../internal.hpp"
@@ -1542,6 +1543,11 @@ static void render_pass_impl(const PassContext& ctx, const std::vector<RenderPas
           uniformOverride = &draw.gx.interpolatedUniformRanges[interpolatedFrame];
         }
         gx::render(draw.gx, ctx, encodeState, renderPasses[idx].requireReadyPipelines, uniformOverride);
+        // A ready shell must not appear on its own when skip-unready-pipelines omitted the model.
+        if (draw.gx.hullPipeline != 0 && encodeState.currentPipeline == draw.gx.pipeline)
+          UNLIKELY {
+            outline::render_hull(draw.gx, ctx, encodeState, renderPasses[idx].requireReadyPipelines, uniformOverride);
+          }
       } break;
       case ShaderType::Clear:
         clear::render(draw.clear, ctx, encodeState.currentPipeline);

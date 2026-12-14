@@ -22,6 +22,9 @@
 // its verdict. The per-scene caches (compiled lists, shape-list records, model names) go on every scene change.
 #include "abi_bridge.h"
 #include "g3d_native.h"
+#include "fighter_outline.h"
+#include <aurora/gfx.h>
+#include <dolphin/gx/GXAurora.h>
 #include "gx_guest_write.h"
 #include "memory.h"
 #include "runtime_log.h"
@@ -47,7 +50,7 @@
 // The few float operations here must round exactly as the guest's (see LoadResMatChan): no fused multiply-add.
 #pragma clang fp contract(off)
 
-extern "C" __attribute__((visibility("hidden"))) MkwNativeHookFn g_mkwNativeHook[4] = {};
+extern "C" __attribute__((visibility("hidden"))) MkwNativeHookFn g_mkwNativeHook[5] = {};
 
 // GX HLE entry points (hle/gx): what the translated nw4r code reaches.
 extern "C" void GX_HLE_FIFO_WriteBurst(const uint8_t* data, uint32_t sizeBytes);
@@ -136,6 +139,9 @@ extern "C" const uint32_t g_mkwGuardedFunctionStarts[];
 extern "C" const uint32_t g_mkwGuardedFunctionCount;
 
 namespace g3dn {
+
+thread_local bool s_outlineCharacter = false;
+thread_local float s_outlineDistance = 0.0f;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Recorder (g3d_native.h)
@@ -1432,6 +1438,8 @@ struct Job {
     std::vector<uint8_t> shadow;       // its Aurora register shadow
     uint32_t mxcsr = 0;                // its float environment (the HLE and Aurora convert floats)
     bool compiled = false;
+    bool outlineCharacter = false;
+    float outlineDistance = 0.0f;
     // Nothing entered the command stream since the previous job's item (begin_deferred_job): the GX thread decodes
     // this job from the state the previous one left, which the worker's published-state mirrors describe, so it keeps
     // them (otherwise invalidated: every vertex descriptor, array and texture published again).
@@ -1539,8 +1547,10 @@ private:
                 GX_HLE_InvalidatePublishedState();
             }
             aurora::gx::worker::attach_deferred_job(job.aurora);
+            if (job.outlineCharacter) GXSetOutlineCharacter(TRUE, job.outlineDistance);
             g_nativeDraw = job.compiled;
             if (!Replay(job.rec, job.plans.data())) s_jobStats.failed.fetch_add(1, std::memory_order_relaxed);
+            if (job.outlineCharacter) GXSetOutlineCharacter(FALSE, 0.0f);
             g_nativeDraw = false;
             if (GXShadowDirtyState() != 0) {
                 GXShadowFlushDirty();
@@ -1830,6 +1840,8 @@ void RunNative(CpuContext* ctx, uint32_t mdl, bool compiled) {
                     job->rec.swap(s_rec);  // s_rec gets the slot's old buffer, cleared before the next recording
                     job->mxcsr = MkwGetHostFpControl();  // MXCSR or FPCR (the worker applies it)
                     job->compiled = compiled;
+                    job->outlineCharacter = s_outlineCharacter;
+                    job->outlineDistance = s_outlineDistance;
                     job->carry = carry;
                     s_jobStats.carried += carry;
                     job->aurora = aj;
@@ -2046,8 +2058,42 @@ bool DrawResMdlDirectlyHook(CpuContext* ctx) {
     return true;
 }
 
+extern "C" void func_801AE668_body(CpuContext* ctx);
+extern "C" void func_801B21E8_body(CpuContext* ctx);
+extern "C" void func_801B1F50_body(CpuContext* ctx);
+extern "C" void func_801B2078_body(CpuContext* ctx);
+
+struct OutlineModelScope {
+    bool previous = s_outlineCharacter;
+    float previousDistance = s_outlineDistance;
+    explicit OutlineModelScope(uint32_t model) {
+        s_outlineCharacter = FighterOutline::IsMainFighterModel(model, Memory::TryRead32);
+        // ScnObj::mMtxArray[MTX_VIEW]._23: distance along the camera direction.
+        s_outlineDistance = s_outlineCharacter ? std::abs(BitsF32(R32(model + 0x98))) : 0.0f;
+        GXSetOutlineCharacter(s_outlineCharacter, s_outlineDistance);
+    }
+    ~OutlineModelScope() {
+        GXSetOutlineCharacter(previous, previousDistance);
+        s_outlineCharacter = previous;
+        s_outlineDistance = previousDistance;
+    }
+};
+
+template <void (*Body)(CpuContext*), bool Dispatcher = true>
+bool DrawSceneModelHook(CpuContext* ctx) {
+    if ((Dispatcher && ctx->gpr[4] != 6 && ctx->gpr[4] != 7) || s_drawSuppressed.load(std::memory_order_relaxed) ||
+        !aurora_get_outlines_enabled()) return false;
+    OutlineModelScope scope(ctx->gpr[3]);
+    Body(ctx);
+    return true;
+}
+
 struct Install {
     Install() {
+        g_mkwNativeHook[1] = DrawSceneModelHook<func_801AE668_body>;
+        g_mkwNativeHook[2] = DrawSceneModelHook<func_801B21E8_body>;
+        g_mkwNativeHook[3] = DrawSceneModelHook<func_801B1F50_body, false>;
+        g_mkwNativeHook[4] = DrawSceneModelHook<func_801B2078_body, false>;
         // On by default (G3D_NATIVE=0: the translated draw path; 2: verify against it). Exact: verify mode found 0
         // mismatches over whole vanilla Training runs, 42.7 calls a frame, and a call it does not handle,
         // or whose subtree a mod patched, runs the translated function.

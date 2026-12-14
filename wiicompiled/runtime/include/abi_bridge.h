@@ -52,9 +52,9 @@ void (*ContinuationAt(uint32_t address))(CpuContext*);  // guest_code_patch.h: t
 // g_mkwNativeHook[slot] after its guard, so a mod's patch of the function still wins. A hook returning true handled
 // the call as the guest code would have: it may use the stack below r1 and the volatile registers the translated
 // function writes, and leaves the non-volatile registers and the caller's frames as they were; false (or no hook)
-// runs the translated body. Slot 0: nw4r::g3d::DrawResMdlDirectly (hle/g3d_native.cpp).
+// runs the translated body. Slots 0..4: DrawResMdlDirectly and the scene-model draw scopes (hle/g3d_native.cpp).
 using MkwNativeHookFn = bool (*)(CpuContext*);
-extern "C" __attribute__((visibility("hidden"))) MkwNativeHookFn g_mkwNativeHook[4];
+extern "C" __attribute__((visibility("hidden"))) MkwNativeHookFn g_mkwNativeHook[5];
 #define MKW_NATIVE_HOOK(slot)                                                     \
     do {                                                                          \
         if (const MkwNativeHookFn mkwHook = g_mkwNativeHook[slot];                \

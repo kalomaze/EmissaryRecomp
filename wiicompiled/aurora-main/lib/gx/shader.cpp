@@ -1512,6 +1512,38 @@ static GXShaderSource build_shader_source(const ShaderConfig& config) noexcept {
       "\n    vec3 nrm_tmp = vec4({}, 0.0) * ubuf.nrm_mtx[in_pnmtxidx];"
       "\n    vec3 mv_nrm = sel(nrm_tmp, normalize(nrm_tmp), dot(nrm_tmp, nrm_tmp) > 1e-10);",
       vtx_attr(config, GX_VA_NRM));
+  if (config.outlineHull) {
+    // Expand along the projected normal and offset depth behind the model. Bind-pose noise keeps the line's
+    // variation attached to the mesh; the zoom exponent lets width grow more slowly than the model on screen.
+    std::string corners;
+    for (int i = 0; i < 8; ++i) {
+      corners += fmt::format(
+          "\n    float hull_h{0} = fract(sin(dot(hull_c + vec3({1}.0, {2}.0, {3}.0), vec3(12.9898, 78.233, 37.719))) * "
+          "43758.5453);",
+          i, i & 1, (i >> 1) & 1, (i >> 2) & 1);
+    }
+    vtxXfrAttrsPre += fmt::format(
+        "\n    vec4 hull_n = vec4(mv_nrm, 0.0) * ubuf.proj;"
+        "\n    vec2 hull_dir = (hull_n.xy - out_pos.xy / out_pos.w * hull_n.w) * ubuf.render_viewport_size;"
+        "\n    hull_dir = sel(vec2(0.0), normalize(hull_dir), dot(hull_dir, hull_dir) > 1e-12);"
+        "\n    vec3 hull_p = {} * hull.shape.y;"
+        "\n    vec3 hull_c = floor(hull_p);"
+        "\n    vec3 hull_f = fract(hull_p);"
+        "\n    vec3 hull_u = hull_f * hull_f * (vec3(3.0) - 2.0 * hull_f);{}"
+        "\n    float hull_noise = mix(mix(mix(hull_h0, hull_h1, hull_u.x), mix(hull_h2, hull_h3, hull_u.x), hull_u.y),"
+        "\n                           mix(mix(hull_h4, hull_h5, hull_u.x), mix(hull_h6, hull_h7, hull_u.x), hull_u.y), "
+        "hull_u.z);"
+        "\n    float hull_swell = clamp(1.0 + hull.params.y * (hull_noise - 0.5) * hull.shape.z, 0.2, 2.0);"
+        "\n    vec4 hull_up = vec4(0.0, 1.0, 0.0, 0.0) * ubuf.proj;"
+        "\n    float hull_view = abs(hull_up.y) / max(abs(out_pos.w), 1e-4) * 0.5 * hull.zoom.x;"
+        "\n    float hull_zoom = clamp(pow(max(hull_view, 1e-3), hull.shape.w), 0.25, 4.0);"
+        "\n    float hull_px = hull.params.x * abs(ubuf.render_viewport_size.y) * hull_swell * hull_zoom;"
+        "\n    vec3 hull_back = mv_pos + sel(vec3(0.0), normalize(mv_pos), dot(mv_pos, mv_pos) > 1e-8) * hull.params.z;"
+        "\n    vec4 hull_far = vec4(hull_back, 1.0) * ubuf.proj;"
+        "\n    out_pos = vec4(out_pos.xy + hull_dir * (hull_px * 2.0) / ubuf.render_viewport_size * out_pos.w,"
+        "\n                   hull_far.z / hull_far.w * out_pos.w, out_pos.w);",
+        vtx_attr(config, GX_VA_POS), corners);
+  }
 
   uniBufAttrs += "\n  mat4 proj;";
   // Only the matrix slots this shader can read are uploaded, in compacted order; see UniformMatrixLayout.
@@ -2148,6 +2180,14 @@ static GXShaderSource build_shader_source(const ShaderConfig& config) noexcept {
   }
 
   fragmentFn += "\n    out_color = prev;";
+  if (config.outlineHull) {
+    // Saturate and deepen the model's colour, mix in the warm tint, then darken it for the shell.
+    fragmentFn +=
+        "\n    float hull_l = dot(prev.rgb, vec3(0.299, 0.587, 0.114));"
+        "\n    vec3 hull_hue = clamp(mix(vec3(hull_l), prev.rgb, hull.shape.x), vec3(0.0), vec3(1.0));"
+        "\n    hull_hue = pow(hull_hue, vec3(hull.zoom.y));"
+        "\n    out_color = vec4(mix(hull_hue, hull.style.rgb, hull.style.a) * hull.params.w, prev.a);";
+  }
   if (usesZTextureDepth) {
     // ztexDepth is in GX's native distance terms (0=near/1=far, see fogDepthExpr's comment above),
     // but the fragment depth must be written in the same host NDC-z convention frag_pos.z itself uses -
@@ -2172,11 +2212,16 @@ static GXShaderSource build_shader_source(const ShaderConfig& config) noexcept {
   source.vertex.stage = SDL_GPU_SHADERSTAGE_VERTEX;
   source.vertex.structs = structs;
   source.vertex.uniforms = {ubuf};
+  if (config.outlineHull) {
+    // Slot 1 in both stages; see outline::render_hull.
+    source.vertex.uniforms.push_back(
+        {.name = "hull", .members = "  vec4 params;\n  vec4 style;\n  vec4 shape;\n  vec4 zoom;"});
+  }
   source.vertex.storageBuffers = {"vbuf", "abuf"};
   source.vertex.varyings = varyings;
   source.fragment.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
   source.fragment.structs = std::move(structs);
-  source.fragment.uniforms = {ubuf};
+  source.fragment.uniforms = source.vertex.uniforms;
   for (u32 i = 0; i < MaxTextures; ++i) {
     source.fragment.textures.push_back({.name = fmt::format("tex{}", i), .kind = gpu::shader::TextureKind::Float});
   }

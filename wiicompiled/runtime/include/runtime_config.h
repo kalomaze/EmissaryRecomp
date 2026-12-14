@@ -41,6 +41,7 @@ struct RuntimeUserConfig {
     std::optional<bool> metalFxSpatialUpscaling;
     std::optional<bool> skipUnreadyPipelines;
     std::optional<bool> disableCopyFilter;
+    std::optional<int32_t> outlines; // [video] outlines: 0 off, 1 thin, 2 thick
     std::optional<bool> textureReplacements;
     std::optional<bool> textureDumps;
     std::optional<bool> showFps;
@@ -484,6 +485,7 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
         FindConfigValue<bool>(document, "video", "metalfx_spatial_upscaling");
     config.skipUnreadyPipelines = FindConfigValue<bool>(document, "video", "skip_unready_pipelines");
     config.disableCopyFilter = FindConfigValue<bool>(document, "video", "disable_copy_filter");
+    config.outlines = FindConfigInt(document, "video", "outlines");
     config.showFps = FindConfigValue<bool>(document, "video", "show_fps");
     config.firstTimeSettingsShown = FindConfigValue<bool>(document, "video", "first_time_settings_shown");
     config.spinningCoins = FindConfigValue<bool>(document, "video", "spinning_coins");
@@ -799,6 +801,12 @@ inline bool SetDisplayMode(std::string value) {
 inline bool SetSkipUnreadyPipelines(bool value) {
     Mutable().skipUnreadyPipelines = value;
     return WriteSetting("video", "skip_unready_pipelines", value ? "true" : "false");
+}
+
+inline bool SetOutlines(int32_t value) {
+    value = std::clamp<int32_t>(value, 0, 2);
+    Mutable().outlines = value;
+    return WriteSetting("video", "outlines", std::to_string(value));
 }
 
 inline bool SetDisableCopyFilter(bool value) {
@@ -1227,6 +1235,11 @@ inline bool SkipUnreadyPipelines(bool fallback = true) {
     return Get().skipUnreadyPipelines.value_or(fallback);
 }
 
+// Experimental Smash-for-3DS outlines. Off by default; changing the choice takes effect immediately.
+inline int32_t Outlines(int32_t fallback = 0) {
+    return std::clamp<int32_t>(Get().outlines.value_or(fallback), 0, 2);
+}
+
 inline bool DisableCopyFilter(bool fallback = true) {
     return Get().disableCopyFilter.value_or(fallback);
 }
@@ -1377,6 +1390,9 @@ inline void LogLoadedConfig() {
             }
             if (config.skipUnreadyPipelines) {
                 std::cout << " skip_unready_pipelines=" << (*config.skipUnreadyPipelines ? "true" : "false");
+            }
+            if (config.outlines) {
+                std::cout << " outlines=" << *config.outlines;
             }
             if (config.disableCopyFilter) {
                 std::cout << " disable_copy_filter=" << (*config.disableCopyFilter ? "true" : "false");

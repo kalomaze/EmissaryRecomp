@@ -8,6 +8,7 @@
 #include "gx_worker.hpp"
 
 #include "../gfx/common.hpp"
+#include "../gfx/outline.hpp"
 #include "../dolphin/gx/__gx.h"
 #include "../gfx/texture_replacement.hpp"
 #include "dolphin/gx/GXAurora.h"
@@ -2358,7 +2359,16 @@ struct CachedPipelineState {
   // Carried here so the draw can be recorded without keeping the PipelineConfig that produced it alive; it is the only field of the config the draw itself still needs.
   u32 dstAlpha = UINT32_MAX;
   ShaderInfo shaderInfo{};
+  gfx::PipelineRef hullRef = 0; // the outline shell's, when the draw gets one (hull_config)
+  u32 hullEpoch = 0;            // gfx::outline::hull_epoch() when hullRef was settled
 };
+
+// Shell selection is rechecked when the option switches between off and on.
+static std::optional<PipelineConfig> hull_config(const PipelineConfig& config) {
+  if (!gfx::outline::hulls_on())
+    return std::nullopt;
+  return outline_pipeline_config(config);
+}
 
 // Every config reaching cached_pipeline_state comes from populate_pipeline_config over a fresh PipelineConfig{}, which
 // writes tevStages[0, tevStageCount) and leaves the later stages default-constructed. Two such configs are byte-equal
@@ -2404,7 +2414,14 @@ static const CachedPipelineState& cached_pipeline_state(const PipelineConfig& co
 
   const HashType hash = pipeline_config_hash(config);
   auto& entry = cache[hash & (CacheSize - 1)];
+  const u32 hullEpoch = gfx::outline::hull_epoch();
   if (entry.valid && entry.state.configHash == hash && same_pipeline_config(entry.config, config)) LIKELY {
+      if (entry.state.hullEpoch != hullEpoch)
+        UNLIKELY { // outlines turned on or off
+          const auto hull = hull_config(entry.config);
+          entry.state.hullRef = hull ? gfx::pipeline_ref(*hull) : 0;
+          entry.state.hullEpoch = hullEpoch;
+        }
     return entry.state;
   }
 
@@ -2416,6 +2433,10 @@ static const CachedPipelineState& cached_pipeline_state(const PipelineConfig& co
       .dstAlpha = config.dstAlpha,
       .shaderInfo = build_shader_info(config.shaderConfig),
   };
+  if (const auto hull = hull_config(config)) {
+    entry.state.hullRef = gfx::pipeline_ref(*hull);
+  }
+  entry.state.hullEpoch = hullEpoch;
   return entry.state;
 }
 
@@ -2425,6 +2446,7 @@ static const CachedPipelineState& resolve_pipeline_state(GXPrimitive prim, GXVtx
     const CachedPipelineState* state = nullptr;
     u32 generation = 0;
     u32 sampleCount = 0;
+    u32 hullEpoch = 0;
     GXPrimitive prim = static_cast<GXPrimitive>(0);
     GXVtxFmt fmt = static_cast<GXVtxFmt>(0);
   };
@@ -2432,10 +2454,10 @@ static const CachedPipelineState& resolve_pipeline_state(GXPrimitive prim, GXVtx
 
   const u32 sampleCount = gfx::get_sample_count();
   const u32 generation = g_gxState.pipelineStateGeneration;
+  const u32 hullEpoch = gfx::outline::hull_epoch();
   if (memo.state != nullptr && memo.generation == generation && memo.sampleCount == sampleCount &&
-      memo.prim == prim && memo.fmt == fmt) LIKELY {
-    return *memo.state;
-  }
+      memo.hullEpoch == hullEpoch && memo.prim == prim && memo.fmt == fmt)
+    LIKELY { return *memo.state; }
 
   PipelineConfig config{};
   populate_pipeline_config(config, prim, fmt);
@@ -2445,6 +2467,7 @@ static const CachedPipelineState& resolve_pipeline_state(GXPrimitive prim, GXVtx
       .state = &state,
       .generation = generation,
       .sampleCount = sampleCount,
+      .hullEpoch = hullEpoch,
       .prim = prim,
       .fmt = fmt,
   };
@@ -3628,6 +3651,8 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount,
       .expandedPrimitive = prim == GX_LINES || prim == GX_LINESTRIP || prim == GX_POINTS,
       .bindGroups = bindGroups,
       .dstAlpha = pipelineState.dstAlpha,
+      .hullPipeline = g_gxState.outlineCharacter ? pipelineState.hullRef : 0,
+      .outlineDistance = g_gxState.outlineDistance,
   });
   if (draw_dump_active()) UNLIKELY {
     dump_draw('U', prim, fmt, vtxCount, vertRange, &pipelineState, &ranges, &uniformRanges.current);
@@ -4027,6 +4052,16 @@ bool handle_aurora(const u8* data, u32& pos, u32 size, bool bigEndian) {
         .znear = nearZ,
         .zfar = farZ,
     });
+  } else if (subCmd == GX_LOAD_AURORA_OUTLINE_CHARACTER) {
+    CHECK(pos + 5 <= size, "GX_LOAD_AURORA_OUTLINE_CHARACTER read overrun");
+    const bool character = data[pos++] != 0;
+    const float distance = read_f32(data + pos, bigEndian);
+    pos += 4;
+    if (g_gxState.outlineCharacter != character || g_gxState.outlineDistance != distance) {
+      g_gxState.outlineCharacter = character;
+      g_gxState.outlineDistance = distance;
+      g_gxState.stateDirty = true; // do not merge a stage draw into a fighter using the same pipeline
+    }
   } else if (subCmd == GX_LOAD_AURORA_SCISSOR_RENDER) {
     CHECK(pos + 16 <= size, "GX_LOAD_AURORA_SCISSOR_RENDER read overrun");
     const int32_t left = static_cast<int32_t>(read_u32(data + pos, bigEndian));
