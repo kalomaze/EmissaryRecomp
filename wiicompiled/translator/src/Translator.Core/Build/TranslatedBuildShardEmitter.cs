@@ -581,8 +581,8 @@ public static partial class TranslatedBuildShardEmitter
     /// </summary>
     private static int NativeHookSlot(uint address) => Array.IndexOf(NativeHookAddresses, address);
 
-    // By slot: 0 nw4r::g3d::DrawResMdlDirectly (runtime/src/hle/g3d_native.cpp).
-    private static readonly uint[] NativeHookAddresses = { 0x801A64B0u };
+    // DrawResMdlDirectly, scene-model dispatchers, then ScnMdl opaque/translucent draw entries (hle/g3d_native.cpp).
+    private static readonly uint[] NativeHookAddresses = { 0x801A64B0u, 0x801AE668u, 0x801B21E8u, 0x801B1F50u, 0x801B2078u };
 
     [GeneratedRegex(@"extern ""C"" void func_(?<address>[0-9A-F]{8})\(CpuContext\* MKW_RESTRICT ctx\)\s*\{", RegexOptions.CultureInvariant)]
     private static partial Regex GuardedEntryRegex();

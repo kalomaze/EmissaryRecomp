@@ -62,5 +62,20 @@ int main() {
         if (!Require(config.audioVolume == std::optional<float>{0.25f},
                      "audio volume after a byte order mark was not loaded")) return 1;
     }
+    for (const int mode : {0, 1, 2}) {
+        std::istringstream input("[video]\noutlines = " + std::to_string(mode) + "\n");
+        const auto config = RuntimeConfigFile::ParseConfig(input, "outlines.toml");
+        if (!Require(config.outlines == std::optional<int32_t>{mode}, "outline choice was not loaded")) return 1;
+    }
+    for (const char* value : {"true", "1.5", "\"thick\""}) {
+        std::istringstream input(std::string("[video]\noutlines = ") + value + "\n");
+        const auto config = RuntimeConfigFile::ParseConfig(input, "invalid-outlines.toml");
+        if (!Require(!config.outlines, "non-integer outline choice was accepted")) return 1;
+    }
+    {
+        std::istringstream input("[video]\nresolution_multiplier = 2\n");
+        const auto config = RuntimeConfigFile::ParseConfig(input, "without-outlines.toml");
+        if (!Require(!config.outlines, "older configs must not enable outlines")) return 1;
+    }
     return 0;
 }

@@ -2,6 +2,7 @@
 
 #ifdef AURORA_ENABLE_GX
 #include "gfx/common.hpp"
+#include "gfx/outline.hpp"
 #include "gfx/efb_ram_copy.hpp"
 #include "gfx/pipeline_cache.hpp"
 #include "gfx/texture_replacement.hpp"
@@ -2931,6 +2932,18 @@ const AuroraBackend* aurora_get_available_backends(size_t* count) {
 void aurora_set_log_level(AuroraLogLevel level) { aurora::g_config.logLevel = level; }
 void aurora_set_pause_on_focus_lost(bool value) { aurora::g_config.pauseOnFocusLost = value; }
 void aurora_set_disable_copy_filter(bool disabled) { aurora::g_config.disableCopyFilter = disabled; }
+bool aurora_get_outlines_enabled() {
+#ifdef AURORA_ENABLE_GX
+  return aurora::gfx::outline::hulls_on();
+#else
+  return false;
+#endif
+}
+void aurora_set_outline_style(float widthFraction, float painterly) {
+#ifdef AURORA_ENABLE_GX
+  aurora::gfx::outline::set_style(widthFraction, painterly);
+#endif
+}
 bool aurora_get_disable_copy_filter() { return aurora::g_config.disableCopyFilter; }
 void aurora_set_background_input(bool value) {
   aurora::g_config.allowJoystickBackgroundEvents = value;

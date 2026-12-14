@@ -166,6 +166,17 @@ void GraphicsRows(std::vector<MenuRow>& rows) {
                         RuntimeConfigFile::SetShowFps(g_showFps);
                     }});
     PictureRows(rows);
+    {
+        static const char* const kOutlines[] = {"Off", "Thin", "Thick"};
+        const int32_t outlines = RuntimeConfigFile::Outlines();
+        rows.push_back({"3DS outlines (experimental)", kOutlines[outlines],
+                        "Colour-tinted mesh outlines around fighters.",
+                        [outlines](int step) {
+                            const int32_t next = (outlines + (step < 0 ? 2 : 1)) % 3;
+                            RuntimeConfigFile::SetOutlines(next);
+                            ApplyOutlineStyle(next);
+                        }});
+    }
     rows.push_back({"Hide first-time shader hitches", OnOff(g_skipUnreadyPipelines),
                     "Skips a draw for a frame while its shader is still being built, instead of pausing.", [](int) {
                         g_skipUnreadyPipelines = !g_skipUnreadyPipelines;

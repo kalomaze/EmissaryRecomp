@@ -436,6 +436,8 @@ struct GXState {
   Vec4<float> zFreezePlane{0.f, 0.f, 0.f, 0.f};
   bool depthUpdate = true;
   bool colorUpdate = true;
+  bool outlineCharacter = false;
+  float outlineDistance = 0.0f;
   bool alphaUpdate = true;
   u8 numChans = 0;
   u8 numIndStages = 0;
@@ -594,7 +596,8 @@ struct ShaderConfig {
   // Per-vertex position matrix indices may name XF rows 30..59 (GXState::pnMtxTexRows): the shader's matrix arrays
   // then cover all twenty slots instead of the ten position slots.
   u8 pnMtxTexRows : 1 = 0;
-  u8 pad1 : 2 = 0;
+  u8 outlineHull : 1 = 0; // expanded skinned mesh, drawn with the opposite culling
+  u8 pad1 : 1 = 0;
   u8 numTexGens = 0;
   u32 zTexture = 0; // bias[0:23], format[24:25], op[26:27]; 0 disables shader depth output.
   std::array<AttrConfig, MaxVtxAttr> attrs;

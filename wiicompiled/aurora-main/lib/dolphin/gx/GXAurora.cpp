@@ -39,6 +39,12 @@ void GXInsertDebugMarker(const char* label) {
   GXWriteString(label);
 }
 
+void GXSetOutlineCharacter(BOOL character, f32 distance) {
+  GX_WRITE_AURORA(GX_LOAD_AURORA_OUTLINE_CHARACTER);
+  GX_WRITE_U8(character != FALSE);
+  GX_WRITE_F32(distance);
+}
+
 void AuroraSetViewportPolicy(AuroraViewportPolicy policy) {
   aurora::gx::worker::sync();  // reads and writes decoded state directly
   const bool changed = g_gxState.viewportPolicy != policy;

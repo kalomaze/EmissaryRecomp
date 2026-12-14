@@ -855,6 +855,19 @@ if(MINGW)
 endif()
 target_compile_features(mkw_disc_image_compare PRIVATE cxx_std_20)
 
+# Draw selection for the optional 3DS mesh shells; no graphics device or game data is needed.
+add_executable(mkw_fighter_outline_tests "${CMAKE_CURRENT_LIST_DIR}/tests/fighter_outline_tests.cpp")
+target_include_directories(mkw_fighter_outline_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/include")
+target_compile_features(mkw_fighter_outline_tests PRIVATE cxx_std_20)
+add_test(NAME mkw_fighter_outline_tests COMMAND mkw_fighter_outline_tests)
+
+add_executable(mkw_outline_config_tests "${CMAKE_CURRENT_LIST_DIR}/tests/outline_config_tests.cpp")
+target_include_directories(mkw_outline_config_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../aurora-main/lib")
+target_link_libraries(mkw_outline_config_tests PRIVATE aurora::gx aurora::pad aurora::mtx aurora::vi aurora::si
+    absl::btree absl::flat_hash_map)
+target_compile_features(mkw_outline_config_tests PRIVATE cxx_std_20)
+add_test(NAME mkw_outline_config_tests COMMAND mkw_outline_config_tests)
+
 add_executable(mkw_runtime_config_tests "${CMAKE_CURRENT_LIST_DIR}/tests/runtime_config_tests.cpp")
 target_include_directories(mkw_runtime_config_tests PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/include"
