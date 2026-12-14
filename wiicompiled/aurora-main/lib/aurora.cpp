@@ -1129,6 +1129,7 @@ bool present_presentation_job(const PresentationJob& job) {
   std::chrono::nanoseconds scheduleWaitDuration{};
   std::chrono::nanoseconds presentDuration{};
   bool presented = false;
+  bool swapchainBusy = false;
   if (g_surfaceReconfigurePending.load(std::memory_order_acquire) ||
       window::native_resize_pending() || !window::is_presentable()) {
     return false;
@@ -1162,15 +1163,24 @@ bool present_presentation_job(const PresentationJob& job) {
     }
     if (!surfaceSizeChanged && window::is_presentable() && gpu::has_surface()) {
       // SDL_GPU presents a swapchain image when the command buffer that acquired it is submitted, so
-      // the schedule wait sits between encoding and the submit.
+      // the schedule wait sits between encoding (or the acquire, when the image is busy) and the submit.
       gpu::Encoder encoder;
       SDL_GPUTexture* swapchainTexture = nullptr;
       uint32_t swapchainWidth = 0;
       uint32_t swapchainHeight = 0;
       const auto acquireStarted = PresentClock::now();
+#if defined(__APPLE__)
+      // Metal presents on the producer thread, so waiting for an in-flight fence stalls the game. With too
+      // many frames in flight SDL returns true and a null texture: drop the copy, keep the frame's pacing,
+      // and submit the empty buffer.
+      const bool acquireOk = encoder && SDL_AcquireGPUSwapchainTexture(
+                                            encoder.cmd(), gpu::swapchain_window(), &swapchainTexture,
+                                            &swapchainWidth, &swapchainHeight);
+#else
       const bool acquireOk = encoder && SDL_WaitAndAcquireGPUSwapchainTexture(
                                             encoder.cmd(), gpu::swapchain_window(), &swapchainTexture,
                                             &swapchainWidth, &swapchainHeight);
+#endif
       if (encoder) {
         gpu::note_swapchain_requested();  // its submit below retires finished work (retire_finished_work_without_present)
       }
@@ -1181,6 +1191,14 @@ bool present_presentation_job(const PresentationJob& job) {
         Log.warn("Swapchain image acquisition failed: {}", SDL_GetError());
         request_surface_reconfigure();
       }
+      // Pace the present itself, not the whole unit, so acquire/encode variance stays out of the cadence.
+      const auto pace = [&] {
+        if (job.presentAt == PresentClock::time_point{}) return;
+        const auto scheduleWaitStarted = PresentClock::now();
+        wait_until_precise(job.presentAt);
+        scheduleWaitDuration = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            PresentClock::now() - scheduleWaitStarted);
+      };
       if (swapchainTexture != nullptr) {
         const SDL_GPUColorTargetInfo colorTarget{
             .texture = swapchainTexture,
@@ -1196,13 +1214,7 @@ bool present_presentation_job(const PresentationJob& job) {
         SDL_EndGPURenderPass(pass);
         encodeDuration = std::chrono::duration_cast<std::chrono::nanoseconds>(
             PresentClock::now() - workStarted - acquireDuration);
-        // Pace the present itself, not the whole unit, so acquire/encode variance stays out of the cadence.
-        if (job.presentAt != PresentClock::time_point{}) {
-          const auto scheduleWaitStarted = PresentClock::now();
-          wait_until_precise(job.presentAt);
-          scheduleWaitDuration = std::chrono::duration_cast<std::chrono::nanoseconds>(
-              PresentClock::now() - scheduleWaitStarted);
-        }
+        pace();
         const auto presentStarted = PresentClock::now();
         g_lastPresentCall = presentStarted;
         {
@@ -1248,7 +1260,9 @@ bool present_presentation_job(const PresentationJob& job) {
                                                                  submissionStarted),
             job.duplicated, job.slidPeriods, lateBy);
       } else {
-        // No image (minimized or occluded); the acquiring command buffer still has to be submitted.
+        // No image (minimized, occluded, or the GPU still busy); keep the cadence, then submit.
+        swapchainBusy = acquireOk;
+        pace();
         std::lock_guard submitLock(g_queueSubmitMutex);
         encoder.submit();
       }
@@ -1305,7 +1319,8 @@ bool present_presentation_job(const PresentationJob& job) {
     }
     // The schedule wait is the pacing itself, not lost time.
     const auto workDuration = totalDuration - scheduleWaitDuration;
-    if ((workDuration >= std::chrono::milliseconds(12) || lateBy >= std::chrono::milliseconds(8) || !presented) &&
+    if ((workDuration >= std::chrono::milliseconds(12) || lateBy >= std::chrono::milliseconds(8) ||
+         (!presented && !swapchainBusy)) &&
         s_hitchesLogged++ < 30) {
       Log.info("Presentation hitch: {:.1f} ms{} (late at dequeue {:.1f}, acquire {:.1f}, encode {:.1f}, submit "
                "{:.1f}, schedule wait {:.1f}, present {:.1f})",
