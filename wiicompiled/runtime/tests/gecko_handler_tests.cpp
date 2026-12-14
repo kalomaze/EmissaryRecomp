@@ -790,9 +790,13 @@ void WatchSave(Watch& w, int slot) {
 
 void WatchRestore(Watch& w, int slot) {
     const Snap& s = w.snaps.at(slot);
-    BrawlDirtyMemory::MarksRestored(s.seq);
+    static uint32_t restores = 0;
+    const bool useRestoring = (++restores & 1u) != 0;
+    if (useRestoring) BrawlDirtyMemory::MarksRestoring(s.seq);
+    else BrawlDirtyMemory::MarksRestored(s.seq);
     w.ww->Capture(w.total, Jobs());
     for (size_t i = 0; i < w.pages.size(); ++i) std::memcpy(Host(w.pages[i], 0x10000), s.bytes.data() + i * 0x10000, 0x10000);
+    if (useRestoring) BrawlDirtyMemory::MarksRestoreWritten();
 }
 
 void ResetUniverse() {

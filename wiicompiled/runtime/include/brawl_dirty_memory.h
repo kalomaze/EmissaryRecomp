@@ -38,19 +38,25 @@ inline void MarksCleared() { markEpoch.fetch_add(1, std::memory_order_acq_rel); 
 inline std::atomic<uint32_t> consumeSeq{0};
 inline void (*consumingMarks)(uint32_t seq) = nullptr;
 inline void (*restoredMarks)(uint32_t seq) = nullptr;
-// A second reader of the tracked pages' marks: the Gecko code handler's write plan (hle/gecko_handler.cpp), which
-// leaves memory it has checked unread for as long as its marks stay clear. It is told before a consume clears marks
-// (to note the set ones) and when a restore is about to rewrite memory without marking it, with or without the
-// interpreter's hooks. Whatever else clears marks or rewrites memory starts a new epoch, which the plan reads itself.
-inline void (*planConsumingMarks)() = nullptr;
-inline void (*planRestoredMarks)() = nullptr;
+// A second reader of dirty marks: the Gecko code handler's write plan (hle/gecko_handler.cpp), which leaves memory it
+// has checked unread for as long as its marks stay clear. On tracked pages it is told before a consume clears marks
+// (with the new consume sequence) and when a restore is about to rewrite tracked memory without marking it (with the
+// snapshot's consume sequence), with or without the interpreter's hooks. On untracked pages, the interpreter's block
+// cache and the Gecko plan coordinate mark clears through planUntrackedMarkClearing / recheckUntrackedMark so neither
+// can clear a dirty mark unseen by the other. trackedEpoch bumps when the tracked page set changes.
+inline void (*planConsumingMarks)(uint32_t seq) = nullptr;
+inline void (*planRestoredMarks)(uint32_t snapshotSeq) = nullptr;
+inline void (*planUntrackedMarkClearing)(uint32_t mark) = nullptr;
+inline void (*recheckUntrackedMark)(uint32_t mark) = nullptr;
+inline std::atomic<uint64_t>* interpLines = nullptr;  // 1 bit per 64-byte mark owned by any BlockCache
+inline std::atomic<uint32_t> trackedEpoch{1};
 inline void MarksConsuming() {
     const uint32_t seq = consumeSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
-    if (planConsumingMarks) planConsumingMarks();
+    if (planConsumingMarks) planConsumingMarks(seq);
     if (consumingMarks) consumingMarks(seq); else MarksCleared();
 }
 inline void MarksRestored(uint32_t snapshotSeq) {
-    if (planRestoredMarks) planRestoredMarks();
+    if (planRestoredMarks) planRestoredMarks(snapshotSeq);
     if (restoredMarks) restoredMarks(snapshotSeq); else MarksCleared();
 }
 // Lean memory: the 64 KiB pages (of the 1 GiB canonical window) whose marks rollback's WriteWatch consumes. Nothing
