@@ -79,3 +79,73 @@ if(MKW_SECTION_ORDERING_FILE)
     endfunction()
     cmake_language(DEFER CALL _mkw_ordering_link_depends)
 endif()
+
+# Hot-function order without a profile build: projects/brawl/symbol_order.txt (projects/brawl/tools/gen_symbol_order.py,
+# from a cycle profile of the game thread) lists the functions holding nearly all of the game thread's cycles in the
+# order they go at the start of .text, each translated wrapper beside its body. Placement only: the code is the same
+# bytes, so nothing it computes can change. Names the build no longer has are ignored; a stale file costs locality only.
+# Linux only, and every C/C++ file gets -ffunction-sections so each function is a section the linker can move (changing
+# this option rebuilds everything once; changing only the file relinks). The linker is asked what it takes: lld the list
+# itself (--symbol-ordering-file), GNU ld >= 2.43 a generated --section-ordering-file. A linker with neither (Ubuntu
+# 24.04's ld 2.42) links without the order and the configure step says so; -fuse-ld=lld gets it there. Not wired
+# elsewhere: Windows (llvm-mingw's lld) would take the same list as -Wl,--Xlink=/order:@file, macOS ld64 as -order_file
+# with a leading '_' on each symbol.
+set(_mkw_symbol_order_default "")
+if(MKW_PLATFORM_LINUX AND NOT MKW_SECTION_ORDERING_FILE AND NOT MKW_PGO_GENERATE
+        AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/../../projects/brawl/symbol_order.txt")
+    get_filename_component(_mkw_symbol_order_default "${CMAKE_CURRENT_LIST_DIR}/../../projects/brawl/symbol_order.txt"
+        ABSOLUTE)
+endif()
+set(MKW_SYMBOL_ORDER_FILE "${_mkw_symbol_order_default}" CACHE FILEPATH
+    "Hot functions first in .text, in this order (one symbol per line; Linux); empty = off")
+if(MKW_SYMBOL_ORDER_FILE)
+    if(NOT MKW_PLATFORM_LINUX)
+        message(FATAL_ERROR "MKW_SYMBOL_ORDER_FILE is wired for Linux links only")
+    endif()
+    if(MKW_SECTION_ORDERING_FILE)
+        message(FATAL_ERROR "MKW_SYMBOL_ORDER_FILE and MKW_SECTION_ORDERING_FILE are exclusive")
+    endif()
+    if(NOT EXISTS "${MKW_SYMBOL_ORDER_FILE}")
+        message(FATAL_ERROR "MKW_SYMBOL_ORDER_FILE=${MKW_SYMBOL_ORDER_FILE} does not exist")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${MKW_SYMBOL_ORDER_FILE}")
+    # One statement per function, in the file's order: its section under each name clang may give it (GNU ld's form).
+    file(STRINGS "${MKW_SYMBOL_ORDER_FILE}" _mkw_order_symbols REGEX "^[^#]")
+    set(_mkw_order_script ".text : {\n")
+    foreach(_s IN LISTS _mkw_order_symbols)
+        string(STRIP "${_s}" _s)
+        if(_s)
+            string(APPEND _mkw_order_script "  *(.text.${_s} .text.hot.${_s} .text.unlikely.${_s})\n")
+        endif()
+    endforeach()
+    string(APPEND _mkw_order_script "}\n")
+    set(_mkw_order_ld "${CMAKE_BINARY_DIR}/symbol_order.ld")
+    file(CONFIGURE OUTPUT "${_mkw_order_ld}" CONTENT "${_mkw_order_script}" @ONLY)  # rewritten only on change
+    include(CheckLinkerFlag)
+    set(_mkw_order_link "")
+    check_linker_flag(CXX "-Wl,--symbol-ordering-file=${MKW_SYMBOL_ORDER_FILE},--no-warn-symbol-ordering" MKW_LINKER_SYMBOL_ORDERING_FILE)
+    if(MKW_LINKER_SYMBOL_ORDERING_FILE)
+        set(_mkw_order_link "${MKW_SYMBOL_ORDER_FILE}")
+        add_link_options("-Wl,--symbol-ordering-file=${MKW_SYMBOL_ORDER_FILE}" "-Wl,--no-warn-symbol-ordering")
+    else()
+        check_linker_flag(CXX "-Wl,--section-ordering-file=${_mkw_order_ld}" MKW_LINKER_SECTION_ORDERING_FILE)
+        if(MKW_LINKER_SECTION_ORDERING_FILE)
+            set(_mkw_order_link "${_mkw_order_ld}")
+            add_link_options("-Wl,--section-ordering-file=${_mkw_order_ld}")
+        endif()
+    endif()
+    if(_mkw_order_link)
+        add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-ffunction-sections>)
+        function(_mkw_symbol_order_link_depends)
+            foreach(_t WiiCompiled WiiCompiledLoader)
+                if(TARGET ${_t})
+                    set_property(TARGET ${_t} APPEND PROPERTY LINK_DEPENDS "${_mkw_order_link}")
+                endif()
+            endforeach()
+        endfunction()
+        cmake_language(DEFER CALL _mkw_symbol_order_link_depends)
+    else()
+        message(STATUS "MKW_SYMBOL_ORDER_FILE: this linker takes neither --symbol-ordering-file (lld) nor "
+            "--section-ordering-file (GNU ld >= 2.43); linking without the hot-function order")
+    endif()
+endif()

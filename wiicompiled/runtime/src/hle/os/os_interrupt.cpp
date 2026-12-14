@@ -31,6 +31,46 @@ inline void UpdateCurrentContextInterruptFlag(bool enabled)
 {
     // Both OSDisableInterrupts and OSRestoreInterrupts land here. A failed lookup means no
     // context exists yet (normal during early boot), so we just skip the write in that case.
+#if MKW_LEAN_MEMORY
+    // The same accesses through the lean window (~3.7 K calls per update, ~40% of them writing). A read is taken
+    // exactly where TryReadGuestScalar takes it (a nonzero full-page bias for its page), and reads the same bytes:
+    // under lean memory every region's storage is the window at its canonical offset. Testing the bias apart from the
+    // data load takes the table out of the load chain (pointer, then flags, instead of bias, pointer, bias, flags).
+    // A write whose 64 KiB chunk has a clear store policy is plain RAM with no executable 4 KiB page under it (the
+    // policy flags every chunk holding one, through every view), in a page the read proved mapped: TryWriteGuestScalar
+    // stores it too (directly, through the sparse sub-page table or through the page entry), with the same dirty mark;
+    // here it skips that table walk. A 1 MiB page crossing, or a flagged chunk, still goes through it as before.
+    using MemoryInline::kPageShift;
+    if (MemoryInline::g_fullPageBias[kOSCurrentContextAddr >> kPageShift] == 0) [[unlikely]] {
+        return;
+    }
+    uint32_t currentContext = 0;
+    std::memcpy(&currentContext, MemoryInline::LeanHost(kOSCurrentContextAddr), sizeof(currentContext));
+    currentContext = MemoryInline::MaybeByteSwap(currentContext);
+    if (currentContext == 0) {
+        return;
+    }
+    const uint32_t modeFlagsAddr = currentContext + 0x1A2u;
+    if (MemoryInline::g_fullPageBias[modeFlagsAddr >> kPageShift] == 0) [[unlikely]] {
+        return;
+    }
+    uint16_t modeFlags = 0;
+    std::memcpy(&modeFlags, MemoryInline::LeanHost(modeFlagsAddr), sizeof(modeFlags));
+    modeFlags = MemoryInline::MaybeByteSwap(modeFlags);
+    const uint16_t updated = enabled ? static_cast<uint16_t>(modeFlags | 0x0002u)
+                                     : static_cast<uint16_t>(modeFlags & static_cast<uint16_t>(~0x0002u));
+    if (updated == modeFlags) {
+        return;
+    }
+    if ((modeFlagsAddr & MemoryInline::kPageMask) == MemoryInline::kPageMask ||
+        MemoryInline::LeanStoreNeedsPolicy(modeFlagsAddr)) [[unlikely]] {
+        MemoryInline::TryWriteGuestScalar(modeFlagsAddr, updated);
+        return;
+    }
+    BrawlDirtyMemory::Mark(modeFlagsAddr, sizeof(updated));
+    const uint16_t swapped = MemoryInline::MaybeByteSwap(updated);
+    std::memcpy(MemoryInline::LeanHost(modeFlagsAddr), &swapped, sizeof(swapped));
+#else
     uint32_t currentContext = 0;
     if (!MemoryInline::TryReadGuestScalar(kOSCurrentContextAddr, currentContext) ||
         currentContext == 0) {
@@ -47,6 +87,7 @@ inline void UpdateCurrentContextInterruptFlag(bool enabled)
         return;
     }
     MemoryInline::TryWriteGuestScalar(modeFlagsAddr, updated);
+#endif
 }
 } // namespace
 

@@ -59,6 +59,9 @@ def translation_fingerprint(sources):
                                   'wiicompiled/projects/brawl/',
                                   'wiicompiled/runtime/src/')) or
               name == 'tools/build.py'}
+    # The link order list and its generator only reach the linker (runtime/cmake/Layout.cmake).
+    for name in ('wiicompiled/projects/brawl/symbol_order.txt', 'wiicompiled/projects/brawl/tools/gen_symbol_order.py'):
+        inputs.pop(name, None)
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
 
