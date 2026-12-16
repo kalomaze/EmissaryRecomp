@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build driver for Linux and Windows. All mutable state belongs to the build directory."""
+"""Build driver for Linux, Windows and macOS. All mutable state belongs to the build directory."""
 import argparse
 import hashlib
 import json
@@ -14,6 +14,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 SDK = '8.0.425'
+MODULE_COUNT = 126
 # Keyed by .NET runtime identifier; Windows ships the SDK as a .zip, Linux and macOS as a .tar.gz.
 SDK_HASHES = {
     'linux-x64': '934b8060a7190e5909ad1fd0785db542f487b3bbf6cdd14826b02095fdd0d0394298b1634085eff302928fccc33f7c1a7253e9b87df555fc36fce819bcd2e798',
@@ -68,9 +69,9 @@ def main():
                         help='extracted disc: built from, and played')
     parser.add_argument('--extract', type=Path, help='disc image to extract to --game, instead of building')
     parser.add_argument('--disc', type=Path,
-                        help='disc image (.iso, .ciso, .wbfs) to build from and play instead of --game: only the code '
-                             'the build translates is extracted (into the build directory); the game reads the rest '
-                             'from the image, which has to stay where it is')
+                        help='disc image (.iso, .ciso, .wbfs, .rvz, .wia) to build from and play instead of --game: '
+                             'only the code the build translates is extracted (into the build directory); the game '
+                             'reads the rest from the image, which has to stay where it is')
     parser.add_argument('--build-dir', type=Path, default=ROOT / 'build')
     parser.add_argument('--cmake', required=True)
     parser.add_argument('--jobs', type=int, default=4)
@@ -154,34 +155,62 @@ def brawl_online_args(args):
     return [f'-DBRAWL_ONLINE_ROOT={core.as_posix()}', f'-DBRAWL_ONLINE_APP_VERSION={app_version}']
 
 
-# What the build reads from the disc (and tools/ci/game_code.py packs): the executable and the code modules.
-CODE_FILES = ('sys/main.dol', 'files/module/')
+def extract_code_tool(cmake, work, build, jobs):
+    """Build the small image-code extractor linked against the runtime's DiscImage reader."""
+    tool_build = build / 'disc-tool'
+    tool_build.mkdir(parents=True, exist_ok=True)
+    compilers = f'{shutil.which("clang")}\n{shutil.which("clang++")}'
+    stamp = tool_build / 'compilers.txt'
+    if stamp.exists() and stamp.read_text() != compilers:
+        (tool_build / 'CMakeCache.txt').unlink(missing_ok=True)
+        (tool_build / 'build.ninja').unlink(missing_ok=True)
+    stamp.write_text(compilers)
+    if not (tool_build / 'build.ninja').exists():
+        run(cmake, '-S', work / 'wiicompiled/runtime/tools/disc_extract_code', '-B', tool_build, '-G', 'Ninja',
+            '-DCMAKE_BUILD_TYPE=Release', f'-DCMAKE_C_COMPILER={shutil.which("clang")}',
+            f'-DCMAKE_CXX_COMPILER={shutil.which("clang++")}')
+    run(cmake, '--build', tool_build, '--target', 'disc-extract-code', '--parallel', jobs)
+    return tool_build / ('disc-extract-code.exe' if os.name == 'nt' else 'disc-extract-code')
 
 
-def extract_code(image, dotnet, work, build):
-    """The disc's code (CODE_FILES) from an image, into <build>/disc; extracted again when the image changes."""
-    with image.open('rb') as stream:
-        magic = stream.read(4)
-    compressed = {b'RVZ\x01': 'RVZ', b'WIA\x01': 'WIA', b'\x01\xc0\x0b\xb1': 'GCZ'}.get(magic)
-    if compressed:
-        raise RuntimeError(
-            f'{image} is in the {compressed} format. The build reads the game\'s code from .iso, .ciso and .wbfs images: '
-            f'convert this one to ISO (Dolphin: right-click the game, Convert File), or build from an extracted disc '
-            f'with -DGAME=<folder>. The built game plays {compressed} images too: point [paths] dvd_root in its '
-            f'UserData/Config.toml at this one afterwards.')
+def extract_code(image, cmake, work, build, jobs):
+    """The disc's code from an image, into <build>/disc; extracted again when the image changes."""
+    if not image.is_file():
+        raise RuntimeError(f'{image}: not a disc image file')
     inputs, stamp = build / 'disc', build / 'disc.json'
     status = image.stat()
-    identity = json.dumps([str(image), status.st_size, status.st_mtime_ns])
-    if stamp.exists() and stamp.read_text() == identity and (inputs / 'sys/main.dol').is_file():
+    with image.open('rb') as stream:
+        sample = stream.read(1 << 20)
+        stream.seek(max(0, status.st_size - (1 << 20)))
+        sample += stream.read(1 << 20)
+    siblings = []
+    if image.suffix == '.wbfs':
+        for index in range(1, 100):
+            part = image.with_suffix(f'.wbf{index}')
+            if not part.exists():
+                break
+            siblings.append([part.stat().st_size, part.stat().st_mtime_ns])
+    identity = json.dumps([str(image), status.st_size, status.st_mtime_ns, siblings,
+                           hashlib.sha256(sample).hexdigest()])
+    if stamp.exists() and stamp.read_text() == identity and (inputs / 'sys/main.dol').is_file() and (
+            inputs / 'files/module').is_dir() and len(list((inputs / 'files/module').glob('*.rel'))) == MODULE_COUNT:
         return inputs
     stamp.unlink(missing_ok=True)
     partial = build / 'disc.partial'
     for folder in (inputs, partial):
         if folder.exists():
             shutil.rmtree(folder)
-    run(dotnet, work / 'tools/disc-extract/bin/Release/net8.0/DiscExtract.dll', image, partial, '--only', *CODE_FILES)
-    partial.rename(inputs)
-    stamp.write_text(identity)
+    tool = extract_code_tool(cmake, work, build, jobs)
+    try:
+        run(tool, image, partial)
+        count = len(list((partial / 'files/module').glob('*.rel')))
+        if count != MODULE_COUNT:
+            raise RuntimeError(f'{image} has {count} .rel modules; the build expects the {MODULE_COUNT} retail modules')
+        partial.rename(inputs)
+        stamp.write_text(identity)
+    except BaseException:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise
     return inputs
 
 
@@ -238,7 +267,7 @@ def build_game(args, game, build):
     source_stamp.write_text(json.dumps(current, sort_keys=True))
     fingerprint = translation_fingerprint(current)
     wc = work / 'wiicompiled'
-    tools = (['tools/disc-extract/DiscExtract'] if args.extract or args.disc else []) + \
+    tools = (['tools/disc-extract/DiscExtract'] if args.extract else []) + \
         ([] if args.extract else ['wiicompiled/translator/src/Translator.Cli/Translator.Cli'])
     for tool in tools:
         run(dotnet, 'build', work / f'{tool}.csproj', '-c', 'Release', '--nologo', '--disable-build-servers')
@@ -252,13 +281,19 @@ def build_game(args, game, build):
         return
     play = game  # what the built game reads: the extracted disc, or the image the code came from
     if args.disc:
-        play, game = args.disc, extract_code(args.disc, dotnet, work, build)
+        play, game = args.disc, extract_code(args.disc, args.cmake, work, build, args.jobs)
     translator = wc / 'translator/src/Translator.Cli/bin/Release/net8.0/Translator.Cli.dll'
     dol = game / 'sys/main.dol'
     if not dol.is_file():
         raise RuntimeError(f'No extracted disc in {game}: run extract.cmake first, or pass -DGAME=<folder>')
+    modules = sorted((game / 'files/module').glob('*.rel'))
+    if not modules:
+        raise RuntimeError(f'No extracted modules in {game}: run extract.cmake first, or pass -DGAME=<folder>')
+    if len(modules) != MODULE_COUNT:
+        print(f'warning: {game} has {len(modules)} .rel modules; the build expects the {MODULE_COUNT} retail modules',
+              flush=True)
     game_inputs = hashlib.sha256()
-    for path in (dol, *sorted((game / 'files/module').iterdir())):
+    for path in (dol, *modules):
         game_inputs.update(path.name.encode() + path.read_bytes())
     decomp = build / f'brawl-{DECOMP}'
     if not (decomp / '.ready').exists():

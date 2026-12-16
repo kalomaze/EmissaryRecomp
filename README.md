@@ -137,14 +137,11 @@ The build takes only the game's code from the image (`sys/main.dol` and `files/m
 `build/`, and produces `build/native/WiiCompiled` (`WiiCompiled.exe` on Windows), set up to play the image itself,
 with its settings and saves in `build/native/UserData`. The game reads the image every time it runs: keep it where it
 is (if you move it, build again with the new path or change `dvd_root` in `build/native/UserData/Config.toml`).
-Rerun the build to resume. ISO, CISO and split WBFS images work for building; keep `.wbf1`, `.wbf2`, etc. beside the
-`.wbfs`.
+Rerun the build to resume. Keep `.wbf1`, `.wbf2`, etc. beside a split `.wbfs`.
 
-The game also plays `.gcz`, `.wia` and `.rvz` images (WIA/RVZ compressed with bzip2 or LZMA are not supported:
-convert those to RVZ with zstd, or to ISO), but the build can't take the code out of them: convert such an image to
-ISO with Dolphin (right-click the game, Convert File) to build, or build from an extracted disc (below) and then set
-`dvd_root` under `[paths]` in `Config.toml` to the image. `WiiCompiled --probe-disc <image>` prints whether an
-image can be read.
+The build reads ISO, CISO, WBFS, RVZ and WIA through the runtime's disc reader; GCZ can be played but not built
+from. LZMA/bzip2 WIA/RVZ can be neither: convert them to ISO or a zstd RVZ. `extract.cmake` still needs ISO, CISO or
+WBFS. `WiiCompiled --probe-disc <image>` reports whether an image is readable.
 
 An extracted disc (Dolphin's Extract Entire Disc: a folder holding `sys` and `files`) works as before: put it in
 `Disc/DATA` and run `cmake -P build.cmake`, or pass `-DGAME=<folder>`. `cmake -DDISC=<image> -P extract.cmake`

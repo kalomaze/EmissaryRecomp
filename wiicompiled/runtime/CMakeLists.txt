@@ -197,9 +197,9 @@ set(MKW_NATIVE_PREBUILT_EXPORT_DIR "" CACHE PATH
 # The two Crypto++ configuration macros are load-bearing for ABI: they shape the
 # structs and inline code the headers generate, so a first-party TU including
 # <cryptopp/...> must see exactly what the archive was compiled with. Both the
-# from-source target below and the prebuilt import in cmake/NativePrebuilt.cmake
-# consume this one definition.
-set(MKW_CRYPTOPP_INTERFACE_DEFINITIONS CRYPTOPP_DISABLE_ASM CRYPTOPP_NO_GLOBAL_BYTE)
+# from-source target and the prebuilt import in cmake/NativePrebuilt.cmake consume
+# this one definition.
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/CryptoppSources.cmake")
 
 # Riivolution XML is parsed with pugixml, matching the parser used by Dolphin.
 # The four upstream files from v1.15 (ee86beb30e4973f5feffe3ce63bfa4fbadf72f38)
@@ -249,13 +249,6 @@ target_compile_features(mkw_toml11 INTERFACE cxx_std_17)
 # Keep upstream sources intact, but do not compile unrelated ciphers and hashes.
 # This list also feeds native prebuilt exports; SIMD/assembly remain disabled.
 if(NOT MKW_NATIVE_PREBUILT_DIR)
-    set(MKW_CRYPTOPP_SOURCES
-        algparam.cpp allocate.cpp asn.cpp basecode.cpp cpu.cpp cryptlib.cpp dll.cpp
-        ec2n.cpp ecp.cpp filters.cpp fips140.cpp gf2n.cpp gfpcrypt.cpp hex.cpp
-        hmac.cpp hrtimer.cpp integer.cpp iterhash.cpp misc.cpp modes.cpp mqueue.cpp
-        nbtheory.cpp oaep.cpp osrng.cpp primetab.cpp pubkey.cpp queue.cpp randpool.cpp
-        rdtables.cpp rijndael.cpp rng.cpp sha.cpp)
-    list(TRANSFORM MKW_CRYPTOPP_SOURCES PREPEND "${CMAKE_CURRENT_LIST_DIR}/third_party/cryptopp/")
     add_library(mkw_cryptopp STATIC ${MKW_CRYPTOPP_SOURCES})
     add_library(mkw::cryptopp ALIAS mkw_cryptopp)
     target_include_directories(mkw_cryptopp SYSTEM PUBLIC third_party)
