@@ -141,7 +141,7 @@ std::string Problem(const fs::path& root) {
         return "That is " + id + ", not Super Smash Bros. Brawl " + kGameId + ". This engine runs only that disc.";
     }
     // Revision 2 is revision 1 with the revision number changed (one byte of boot.bin, one of main.dol);
-    // dvd.cpp hands the game revision 1's disc ID, so either runs as revision 1.
+    // the port runs either.
     if (revision != 1 && revision != 2) {
         return "That is Super Smash Bros. Brawl revision " + std::to_string(revision) +
                ". This port runs revision 1 or 2 (Dolphin shows it under Properties > Info).";

@@ -1271,10 +1271,7 @@ extern "C" void DVDInit_HLE()
         haveId = static_cast<bool>(boot.read(reinterpret_cast<char*>(id), sizeof(id)));
     }
     if (haveId) {
-        // Brawl revision 2 differs from revision 1 only in this byte and the matching operand of main.dol's
-        // revision check (0x8001BC9F). This build runs revision 1's main.dol, so it gets revision 1's disc ID:
-        // its RAM is then the same as on a revision 1 disc.
-        if (std::memcmp(id, "RSBE01", 6) == 0 && id[7] == 2) id[7] = 1;
+        // The build runs the image's own main.dol (revision 1 or 2), so expose its ID unchanged.
         for (uint32_t i = 0; i < sizeof(id); ++i) Memory::Write8(diskHeader + i, id[i]);
     }
     Memory::Write32(diskHeader + 0x00, CurrentDiscGameCode());
@@ -1538,7 +1535,7 @@ extern "C" int32_t DVDLowRead_HLE(uint32_t buffer, uint32_t length, uint32_t off
             return finish(false);
         }
         Memory::Write32(buffer + 0x00, CurrentDiscGameCode());
-        Memory::Write16(buffer + 0x04, 0x3031);     // 01
+        Memory::Write32(buffer + 0x04, Memory::Read32(0x80000004));  // maker, disc number, revision
         GxNotifyGuestRamDmaWrite(buffer, length);
         return finish(true);
     }

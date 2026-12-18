@@ -1,7 +1,7 @@
 schema_version: 1
 workspace_root: ../..
 
-# Super Smash Bros. Brawl, North America (RSBE01 rev 1): main.dol. The game's .rel modules (files/module) are
+# Super Smash Bros. Brawl, North America (RSBE01 rev 1 or 2): main.dol. The game's .rel modules (files/module) are
 # pre-linked at their load addresses separately (see tools/).
 project:
   id: brawl-rsbe01
@@ -28,8 +28,8 @@ inputs:
 translation:
   entry_points:
     - 0x8000403C
-  # Function starts from the Brawl decompilation (doldecomp/brawl, config/RSBE01_02/symbols.txt). Its rev 2 layout
-  # matches this rev 1 main.dol (every function end checked).
+  # Function starts from the Brawl decompilation (doldecomp/brawl, config/RSBE01_02/symbols.txt). Its layout
+  # matches the rev 1 or 2 main.dol (every function end checked).
   function_map:
     path: projects/brawl/MAP_full.txt  # MAP.txt (main.dol) + MAP_modules.txt, written by build_modules.py
   allow_unsupported_instructions: false

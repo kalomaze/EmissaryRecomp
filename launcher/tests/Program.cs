@@ -102,6 +102,7 @@ try
     Check(lzma.Action == DiscSetup.Action.Refuse && lzma.Message.Contains("Convert File"), "unsupported RVZ (no WiiDisc fallback): refused, with how to convert");
     Check(DiscSetup.Decide(Rvz("pal.rvz", "RSBP01", 1), _ => Ok("rvz", "RSBP01")).Action == DiscSetup.Action.Refuse, "another region: refused");
     Check(DiscSetup.Decide(Rvz("rev0.rvz", "RSBE01", 0), _ => Ok("rvz", "RSBE01", 0)).Action == DiscSetup.Action.Refuse, "another revision: refused");
+    Check(DiscSetup.Decide(Rvz("rev2.rvz", "RSBE01", 2), _ => Ok("rvz", "RSBE01", 2)).Action == DiscSetup.Action.UseImage, "revision 2: accepted");
     Check(DiscSetup.Decide(rvz, _ => DiscSetup.Probe.NotRun("missing")).Action == DiscSetup.Action.Refuse, "game can't be asked, RVZ: refused (can't extract)");
     var notDisc = DiscSetup.Decide(junk, _ => Error("not-a-disc", "this is not a Wii disc"));
     Check(notDisc.Action == DiscSetup.Action.Refuse && notDisc.Message.Contains("not a Wii disc"), "not a disc: refused with the game's reason");
@@ -115,6 +116,10 @@ try
     File.WriteAllBytes(Path.Combine(discDir, "sys", "boot.bin"), DiscHeader("RSBE01", 1));
     var byHand = DiscSetup.Check(userData, null, discDir);
     Check(byHand.Ok && byHand.Kind == DiscSetup.Kind.Folder && DiscSetup.SamePath(byHand.Path, discDir), "disc put in Disc/DATA by hand, no dvd_root");
+    string rev2Dir = Path.Combine(root, "Disc", "REV2");
+    Directory.CreateDirectory(Path.Combine(rev2Dir, "sys"));
+    File.WriteAllBytes(Path.Combine(rev2Dir, "sys", "boot.bin"), DiscHeader("RSBE01", 2));
+    Check(DiscSetup.Check(userData, null, rev2Dir) is { Ok: true, Kind: DiscSetup.Kind.Folder }, "revision 2 folder: accepted");
     Check(DiscSetup.Check(userData, DiscSetup.ExtractedRoot, discDir) is { Ok: true, Kind: DiscSetup.Kind.Folder }, "the launcher's extraction (../../Disc/DATA)");
     var outside = DiscSetup.RootValue(rvz, root, userData);
     Check(Path.IsPathRooted(outside) && DiscSetup.SamePath(outside, rvz), "image elsewhere: absolute dvd_root");

@@ -1151,7 +1151,7 @@ sealed class MainWindow : Window
             "(it may be split into .part files: join them with  cat game.part* > game.iso ); USB Loader GX writes a .wbfs.\n" +
             "3. Copy the file to this PC and choose it with the button above. .iso, .ciso, .wbfs (keep any .wbf1, .wbf2 beside it), " +
             "and Dolphin's .rvz, .wia and .gcz all work.\n" +
-            "The USA release, revision 1, works (the European and Japanese discs do not). " +
+            "The USA release, revision 1 or 2, works (the European and Japanese discs do not). " +
             "A Dolphin-extracted folder also works: put it in Disc/DATA next to the launcher, or choose it with the button above."));
     }
 

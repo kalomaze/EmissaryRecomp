@@ -63,9 +63,9 @@ sealed class WiiDisc : IDisposable
             throw new InvalidDataException("The partition did not decrypt correctly; the image is damaged or not a plain Wii disc.");
     }
 
-    // The one disc the translation was made from: Super Smash Bros. Brawl, USA, revision 1 (the common print).
+    // The one disc the translation was made from: Super Smash Bros. Brawl, USA, revision 1 or 2.
     public const string Game = "RSBE01";
-    public const int GameRevision = 1;
+    public static bool IsSupportedRevision(int revision) => revision is 1 or 2;
 
     // "" when this is the disc the game runs, else why not.
     public string Problem() => ProblemOf(GameId, Revision, Title);
@@ -74,8 +74,8 @@ sealed class WiiDisc : IDisposable
     {
         if (gameId != Game)
             return $"That is {gameId} ({title}), not Super Smash Bros. Brawl for the USA (RSBE01). Only that disc works.";
-        if (revision != GameRevision)
-            return $"That is Super Smash Bros. Brawl USA revision {revision}; only revision {GameRevision} works.";
+        if (!IsSupportedRevision(revision))
+            return $"That is Super Smash Bros. Brawl USA revision {revision}; only revisions 1 and 2 work.";
         return "";
     }
 

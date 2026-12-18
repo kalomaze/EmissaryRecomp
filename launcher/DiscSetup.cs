@@ -47,8 +47,8 @@ static class DiscSetup
             var bytes = new byte[8];
             using (var f = File.OpenRead(boot)) f.ReadExactly(bytes, 0, 8);
             string id = Encoding.ASCII.GetString(bytes, 0, 6);
-            if (id != WiiDisc.Game || bytes[7] != WiiDisc.GameRevision)
-                return new(false, $"The disc folder holds {id} revision {bytes[7]}, not Super Smash Bros. Brawl USA revision {WiiDisc.GameRevision}: {path}", path, Kind.Folder);
+            if (id != WiiDisc.Game || !WiiDisc.IsSupportedRevision(bytes[7]))
+                return new(false, $"The disc folder holds {id} revision {bytes[7]}, not Super Smash Bros. Brawl USA revision 1 or 2: {path}", path, Kind.Folder);
             return new(true, "Super Smash Bros. Brawl (USA) is ready: " + path, path, Kind.Folder);
         }
         if (!string.IsNullOrEmpty(configured) && !Directory.Exists(path) && LooksLikeImage(path))
