@@ -728,6 +728,11 @@ static void load_pipeline_cache_entries(ShaderType type, uint32_t configVersion,
     config.msaaSamples = static_cast<uint16_t>(samples);
     config.depthFormat = gpu::g_graphicsConfig.depthFormat;
     if constexpr (std::is_same_v<PipelineConfig, gx::PipelineConfig>) {
+      // A 3DS shell recorded before outline::composite replaced it is never drawn again.
+      if (config.shaderConfig.outlineHull == 2 && !config.shaderConfig.outlineImage)
+        continue;
+      if (config.shaderConfig.outlineImage)
+        config.msaaSamples = 1; // the outline image has one sample (outline::composite)
       if (config.depthFormat == SDL_GPU_TEXTUREFORMAT_D32_FLOAT && config.shaderConfig.outlineHull >= 2)
         continue;
     }

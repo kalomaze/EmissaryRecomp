@@ -610,15 +610,18 @@ struct ShaderConfig {
   // Per-vertex position matrix indices may name XF rows 30..59 (GXState::pnMtxTexRows): the shader's matrix arrays
   // then cover all twenty slots instead of the ten position slots.
   u8 pnMtxTexRows : 1 = 0;
-  u8 outlineHull : 2 = 0; // 0 body, 1 colour-tinted shell, 2 stencil-masked 3DS shell, 3 body writing the stencil for it
+  u8 outlineHull : 2 = 0; // 0 body, 1 colour-tinted shell, 2 3DS edge material (outlineImage), 3 body writing the stencil
   u8 numTexGens : 4 = 0;  // at most GX_MAX_TEXCOORD (8)
   // A ShadingMode, set only on the draws it changes (shading_for_draw): Wireframe on a 3D draw's triangles, Anime,
   // Polygonal and Minimal on a draw lit by a light. Shares numTexGens's byte, so a pipeline cache record from before it reads as Normal.
   u8 shading : 3 = 0;
-  // A 3DS shell of a double-sided body (a cape): drawn unculled, each vertex pushed out on the side away from the
-  // camera, so the sheet is outlined from either side (outline::build_geometry).
-  u8 doubleSidedHull : 1 = 0;
-  u32 zTexture = 0; // bias[0:23], format[24:25], op[26:27]; 0 disables shader depth output.
+  u8 reservedHullBit : 1 = 0; // was the 3DS shell's double-sided push, before outline::composite
+  u32 zTexture : 28 = 0; // bias[0:23], format[24:25], op[26:27]; 0 disables shader depth output.
+  // A 3DS outline's image draw (outline::pipeline_config): the shell's edge colour on the body itself, unpushed, into
+  // the pass's outline image, which outline::composite draws around the character at a fixed width on screen. In
+  // zTexture's spare top bits, which a pipeline cache record from before it has clear.
+  u32 outlineImage : 1 = 0;
+  u32 reservedZBits : 3 = 0;
   std::array<AttrConfig, MaxVtxAttr> attrs;
   std::array<TevSwap, MaxTevSwap> tevSwapTable;
   std::array<TevStage, MaxTevStages> tevStages;

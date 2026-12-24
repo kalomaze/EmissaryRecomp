@@ -1637,7 +1637,7 @@ static GXShaderSource build_shader_source(const ShaderConfig& config) noexcept {
         "\n                   hull_far.z / hull_far.w * out_pos.w, out_pos.w);",
         vtx_attr(config, GX_VA_POS), corners);
   } else if (config.outlineHull == 2) {
-    vtxXfrAttrsPre += gfx::outline::build_geometry(config.doubleSidedHull != 0);
+    vtxXfrAttrsPre += gfx::outline::build_geometry();
   }
 
   uniBufAttrs += "\n  mat4 proj;";

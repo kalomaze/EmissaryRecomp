@@ -1,8 +1,9 @@
 #pragma once
 
-// Smash-for-3DS outlines. An opaque skinned mesh of a playable character (the draws the game marks with
-// GXSetOutlineScope) is drawn again, expanded along its normals with opposite culling and colour-derived dark ink. The
-// shell's depth is behind the model, leaving its rim visible.
+// Character outlines. Classic: an opaque skinned mesh of a playable character (the draws the game marks with
+// GXSetOutlineScope) is drawn again, expanded along its normals with opposite culling and colour-derived dark ink, its
+// depth behind the model, leaving its rim visible. Smash for 3DS: drawn on screen around the character at a fixed
+// width (outline_pass.hpp).
 #include "../gx/pipeline.hpp"
 
 namespace aurora::gfx::outline {
