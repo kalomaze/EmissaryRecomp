@@ -1785,17 +1785,18 @@ gpu::GraphicsPipeline build_pipeline(const PipelineConfig& config, const GXShade
   ZoneScoped;
   const auto blendState = to_blend_state(config.blendMode, config.blendFacSrc, config.blendFacDst, config.blendOp,
                                          config.pixelFmt, config.dstAlpha);
+  // A 3DS outline image draw (gfx::outline::composite) writes its edge colour to the RGBA8 outline image, unblended.
+  const bool image = config.shaderConfig.outlineImage != 0;
   const SDL_GPUColorTargetDescription colorTarget{
-      .format = g_graphicsConfig.surfaceFormat,
+      .format = image ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM : g_graphicsConfig.surfaceFormat,
       .blend_state =
+          image ? SDL_GPUColorTargetBlendState{.enable_blend = false} :
           SDL_GPUColorTargetBlendState{
               .src_color_blendfactor = blendState.color.srcFactor,
               .dst_color_blendfactor = blendState.color.dstFactor,
               .color_blend_op = blendState.color.operation,
-              .src_alpha_blendfactor =
-                  config.shaderConfig.outlineHull == 2 ? SDL_GPU_BLENDFACTOR_ONE : blendState.alpha.srcFactor,
-              .dst_alpha_blendfactor =
-                  config.shaderConfig.outlineHull == 2 ? SDL_GPU_BLENDFACTOR_ZERO : blendState.alpha.dstFactor,
+              .src_alpha_blendfactor = blendState.alpha.srcFactor,
+              .dst_alpha_blendfactor = blendState.alpha.dstFactor,
               .alpha_blend_op = blendState.alpha.operation,
               .color_write_mask = config.shaderConfig.shading == static_cast<u8>(ShadingMode::Invisible)
                                       ? SDL_GPUColorComponentFlags{0}
@@ -1804,12 +1805,11 @@ gpu::GraphicsPipeline build_pipeline(const PipelineConfig& config, const GXShade
               .enable_color_write_mask = true,
           },
   };
-  const bool outline = config.shaderConfig.outlineHull == 2;
   const SDL_GPUStencilOpState stencil{
       .fail_op = SDL_GPU_STENCILOP_KEEP,
-      .pass_op = outline ? SDL_GPU_STENCILOP_INVERT : SDL_GPU_STENCILOP_REPLACE,
+      .pass_op = SDL_GPU_STENCILOP_REPLACE,
       .depth_fail_op = SDL_GPU_STENCILOP_KEEP,
-      .compare_op = outline ? SDL_GPU_COMPAREOP_LESS : SDL_GPU_COMPAREOP_ALWAYS,
+      .compare_op = SDL_GPU_COMPAREOP_ALWAYS,
   };
   const SDL_GPUGraphicsPipelineCreateInfo info{
       .vertex_shader = shaders.vertex->handle,
@@ -1835,7 +1835,7 @@ gpu::GraphicsPipeline build_pipeline(const PipelineConfig& config, const GXShade
               .write_mask = 0xFF,
               .enable_depth_test = true,
               .enable_depth_write = config.depthUpdate,
-              .enable_stencil_test = outline || config.shaderConfig.outlineHull == 3,
+              .enable_stencil_test = config.shaderConfig.outlineHull == 3,
           },
       .target_info =
           SDL_GPUGraphicsPipelineTargetInfo{

@@ -199,9 +199,6 @@ struct RenderPass {
   bool clearColor = true;
   bool clearDepth = true;
   bool clearStencil = false;
-  bool retainOutlines = false;
-  std::shared_ptr<outline::Continuation> outlines;
-  StagingSizes outlineStagingSizes{};
   // The resolve destination outlives the frame with no re-issue path (one-shot
   // bake), so this pass may not drop draws even in skip-unready-pipelines mode.
   bool requireReadyPipelines = false;
@@ -1203,12 +1200,6 @@ void split_staging_batch() {
   const auto renderViewport = gx::g_gxState.renderViewport;
   const auto renderScissor = gx::g_gxState.renderScissor;
   auto& active = g_renderPasses[g_currentRenderPass];
-  if (outline::three_ds_on()) {
-    active.retainOutlines = true;
-    if (!active.outlines)
-      active.outlines = std::make_shared<outline::Continuation>();
-    active.outlineStagingSizes = staging_usage();
-  }
   RenderPass continuation{
       .colorView = active.colorView,
       .resolveView = active.resolveView,
@@ -1220,7 +1211,6 @@ void split_staging_batch() {
       .msaaSamples = active.msaaSamples,
       .clearColor = false,
       .clearDepth = false,
-      .outlines = active.outlines,
       .requireReadyPipelines = active.requireReadyPipelines || offscreen,
   };
   auto suspended = std::move(g_suspendedEfbPass);
@@ -1292,6 +1282,10 @@ static const char* render_pass_label(u32 index) noexcept {
 static void render_pass_impl(const PassContext& ctx, const std::vector<RenderPass>& passes, u32 idx,
                              int32_t interpolatedFrame, DebugFrameData& debugFrame);
 
+static bool is_outline_image_draw(const Command& command, const OutlineStyle& style);
+static void render_outline_image(const RenderPass& pass, gpu::Encoder& cmd, const uint8_t* uniforms,
+                                 int32_t interpolatedFrame, OutlineStyle style);
+
 static void render_impl(std::vector<RenderPass>& renderPasses, gpu::Encoder& cmd, const uint8_t* uniforms,
                         int32_t interpolatedFrame, bool finalize, DebugFrameData& debugFrame,
                         const depth_peek::FrameMapping& depthMapping, OutlineStyle style, bool recycle = true) {
@@ -1356,6 +1350,12 @@ static void render_impl(std::vector<RenderPass>& renderPasses, gpu::Encoder& cmd
         .clear_stencil = 200,
     };
 
+    // 3DS outlines: the pass's outline image first, for outline::composite.
+    if (style.threeDS &&
+        std::any_of(passInfo.commands.begin(), passInfo.commands.end(),
+                    [&](const Command& command) { return is_outline_image_draw(command, style); }))
+      render_outline_image(passInfo, cmd, uniforms, interpolatedFrame, style);
+
     SDL_PushGPUDebugGroup(cmd.cmd(), render_pass_label(i));
     SDL_GPURenderPass* pass = cmd.begin_render_pass(&colorTarget, 1, &depthTarget);
     const PassContext ctx{
@@ -1368,8 +1368,6 @@ static void render_impl(std::vector<RenderPass>& renderPasses, gpu::Encoder& cmd
     };
     render_pass_impl(ctx, renderPasses, i, interpolatedFrame, debugFrame);
     SDL_EndGPURenderPass(pass);
-    if (passInfo.outlines)
-      passInfo.outlines->CopyBuffers(cmd);
     SDL_PopGPUDebugGroup(cmd.cmd());
 
     if (finalize && i == renderPasses.size() - 1) {
@@ -1510,6 +1508,81 @@ static const Range* interpolated_uniforms(const gx::DrawData& data, int32_t inte
   return nullptr;
 }
 
+// A 3DS outlined draw, drawn into the pass's outline image (outline::composite) when the frame has 3DS outlines.
+static bool is_outline_image_draw(const Command& command, const OutlineStyle& style) {
+  return style.threeDS && command.type == CommandType::Draw && command.data.draw.type == ShaderType::GX &&
+         command.data.draw.gx.hullPipeline != 0 && command.data.draw.gx.outline.threeDS;
+}
+
+// The pass's 3DS outline image: its outlined draws (DrawData::hullPipeline), each with its edge colour, into a colour
+// image and a depth image of their own (outline::image_targets). A draw whose own pipeline would be skipped leaves
+// no outline.
+static void render_outline_image(const RenderPass& passInfo, gpu::Encoder& cmd, const uint8_t* uniforms,
+                                 int32_t interpolatedFrame, OutlineStyle style) {
+  const auto& targets = outline::image_targets(passInfo.targetSize.width, passInfo.targetSize.height);
+  if (!targets.color || !targets.depth)
+    return;
+  const SDL_GPUColorTargetInfo colorTarget{
+      .texture = targets.color->handle,
+      .clear_color = SDL_FColor{0.f, 0.f, 0.f, 0.f},
+      .load_op = SDL_GPU_LOADOP_CLEAR,
+      .store_op = SDL_GPU_STOREOP_STORE,
+  };
+  const bool stencil = gpu::g_graphicsConfig.depthFormat != SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+  const SDL_GPUDepthStencilTargetInfo depthTarget{
+      .texture = targets.depth->handle,
+      .clear_depth = gx::UseReversedZ ? 0.0f : 1.0f,
+      .load_op = SDL_GPU_LOADOP_CLEAR,
+      .store_op = SDL_GPU_STOREOP_STORE,
+      .stencil_load_op = stencil ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_DONT_CARE,
+      .stencil_store_op = SDL_GPU_STOREOP_DONT_CARE,
+  };
+  SDL_PushGPUDebugGroup(cmd.cmd(), "Outline image");
+  SDL_GPURenderPass* pass = cmd.begin_render_pass(&colorTarget, 1, &depthTarget);
+  const PassContext ctx{
+      .cmd = cmd.cmd(),
+      .pass = pass,
+      .uniforms = uniforms,
+      .targetWidth = passInfo.targetSize.width,
+      .targetHeight = passInfo.targetSize.height,
+      .outlineStyle = style,
+  };
+  gx::DrawEncodeState encodeState{};
+  const auto& emptyTextures = *gx::g_emptyTextureBindings;
+  encodeState.boundTextureBindGroup = &emptyTextures;
+  const std::array storageBuffers{g_vertexBuffer->handle, g_storageBuffer->handle};
+  SDL_BindGPUVertexStorageBuffers(pass, 0, storageBuffers.data(), storageBuffers.size());
+  SDL_BindGPUFragmentSamplers(pass, 0, emptyTextures.raw.data(), emptyTextures.count);
+  for (const auto& command : passInfo.commands) {
+    if (command.type == CommandType::SetViewport) {
+      const auto& vp = command.data.setViewport;
+      const SDL_GPUViewport viewport{.x = vp.left,
+                                     .y = vp.top,
+                                     .w = vp.width,
+                                     .h = vp.height,
+                                     .min_depth = gx::UseReversedZ ? 1.0f - vp.zfar : vp.znear,
+                                     .max_depth = gx::UseReversedZ ? 1.0f - vp.znear : vp.zfar};
+      SDL_SetGPUViewport(pass, &viewport);
+    } else if (command.type == CommandType::SetScissor) {
+      const auto& sc = command.data.setScissor;
+      const auto& size = passInfo.targetSize;
+      const auto left = std::clamp(sc.x, 0, static_cast<int32_t>(size.width));
+      const auto top = std::clamp(sc.y, 0, static_cast<int32_t>(size.height));
+      const auto right = std::clamp(sc.x + sc.width, left, static_cast<int32_t>(size.width));
+      const auto bottom = std::clamp(sc.y + sc.height, top, static_cast<int32_t>(size.height));
+      const SDL_Rect rect{left, top, right - left, bottom - top};
+      SDL_SetGPUScissor(pass, &rect);
+    } else if (is_outline_image_draw(command, style)) {
+      const auto& draw = command.data.draw.gx;
+      if (pipeline_would_bind(draw.pipeline, passInfo.requireReadyPipelines))
+        outline::render_hull(draw, ctx, encodeState, passInfo.requireReadyPipelines,
+                             interpolated_uniforms(draw, interpolatedFrame));
+    }
+  }
+  SDL_EndGPURenderPass(pass);
+  SDL_PopGPUDebugGroup(cmd.cmd());
+}
+
 // The outline shells of a character model's run of draws (the same DrawData::hullGroup, from `first`), drawn before
 // the run itself; returns the run's end. A shell is only drawn with its model's own draw ready (a skipped unready
 // pipeline must not leave a shell on its own).
@@ -1544,15 +1617,40 @@ static void render_pass_impl(const PassContext& ctx, const std::vector<RenderPas
   SDL_BindGPUVertexStorageBuffers(ctx.pass, 0, storageBuffers.data(), storageBuffers.size());
   SDL_BindGPUFragmentSamplers(ctx.pass, 0, emptyTextures.raw.data(), emptyTextures.count);
 
-  std::optional<outline::PassEncoder> outlines;
   const auto& pass = renderPasses[idx];
-  if (ctx.outlineStyle.threeDS)
-    outlines.emplace(ctx, encodeState, pass.outlines, pass.requireReadyPipelines, pass.retainOutlines,
-                     pass.outlineStagingSizes);
-
   const auto& commands = renderPasses[idx].commands;
   size_t hullRunEnd = 0;
+  // 3DS outlines (outline::composite), drawn once the pass's last outlined draw is done: before the first draw after it
+  // that is not an opaque GX one (the effects and the HUD drawn over the characters), or at the pass's end.
+  size_t lastImageDraw = SIZE_MAX;
+  uint32_t imageBlends = 0;
+  float imageWidth = 0.f;
+  for (size_t k = 0; k < commands.size(); ++k) {
+    if (!is_outline_image_draw(commands[k], ctx.outlineStyle))
+      continue;
+    lastImageDraw = k;
+    const auto edge = outline::edge_setting(commands[k].data.draw.gx, ctx.outlineStyle);
+    imageBlends |= 1u << edge.blend;
+    imageWidth = std::max(imageWidth, edge.width);
+  }
+  bool compositePending = lastImageDraw != SIZE_MAX;
+  SDL_GPUViewport viewport{0.f, 0.f, float(ctx.targetWidth), float(ctx.targetHeight), 0.f, 1.f};
+  SDL_Rect scissor{0, 0, int(ctx.targetWidth), int(ctx.targetHeight)};
+  const auto drawComposite = [&] {
+    compositePending = false;
+    const auto& targets = outline::image_targets(pass.targetSize.width, pass.targetSize.height);
+    outline::composite(ctx, targets, pass.colorView->samples, static_cast<SDL_GPUTextureFormat>(pass.depthView->format),
+                       imageBlends, imageWidth);
+    encodeState.currentPipeline = UINTPTR_MAX;
+    encodeState.boundTextureBindGroup = &emptyTextures;
+    SDL_BindGPUFragmentSamplers(ctx.pass, 0, emptyTextures.raw.data(), emptyTextures.count);
+    SDL_SetGPUViewport(ctx.pass, &viewport);
+    SDL_SetGPUScissor(ctx.pass, &scissor);
+  };
   for (const auto& cmd : commands) {
+    if (compositePending && static_cast<size_t>(&cmd - commands.data()) > lastImageDraw &&
+        cmd.type == CommandType::Draw && (cmd.data.draw.type != ShaderType::GX || !cmd.data.draw.gx.outline.opaque))
+      drawComposite();
 #ifdef AURORA_GFX_DEBUG_GROUPS
     {
       size_t firstDiff = lastDebugGroupStack.size();
@@ -1587,11 +1685,9 @@ static void render_pass_impl(const PassContext& ctx, const std::vector<RenderPas
       // aurora's apply_viewport (lib/gfx/encoding.cpp) exactly.
       const float minDepth = gx::UseReversedZ ? 1.0f - vp.zfar : vp.znear;
       const float maxDepth = gx::UseReversedZ ? 1.0f - vp.znear : vp.zfar;
-      const SDL_GPUViewport viewport{
+      viewport = SDL_GPUViewport{
           .x = vp.left, .y = vp.top, .w = vp.width, .h = vp.height, .min_depth = minDepth, .max_depth = maxDepth};
       SDL_SetGPUViewport(ctx.pass, &viewport);
-      if (outlines)
-        outlines->viewport = viewport;
     } break;
     case CommandType::SetScissor: {
       const auto& sc = cmd.data.setScissor;
@@ -1602,21 +1698,15 @@ static void render_pass_impl(const PassContext& ctx, const std::vector<RenderPas
           std::clamp(sc.x + sc.width, left, static_cast<int32_t>(size.width));
       const auto bottom =
           std::clamp(sc.y + sc.height, top, static_cast<int32_t>(size.height));
-      const SDL_Rect rect{left, top, right - left, bottom - top};
-      SDL_SetGPUScissor(ctx.pass, &rect);
-      if (outlines)
-        outlines->scissor = rect;
+      scissor = SDL_Rect{left, top, right - left, bottom - top};
+      SDL_SetGPUScissor(ctx.pass, &scissor);
     } break;
     case CommandType::Draw: {
       const auto& draw = cmd.data.draw;
-      if (outlines && draw.type != ShaderType::GX)
-        outlines->BeforeDraw(nullptr, nullptr);
       switch (draw.type) {
       case ShaderType::GX: {
         const auto* uniformOverride = interpolated_uniforms(draw.gx, interpolatedFrame);
-        if (outlines)
-          outlines->BeforeDraw(&draw.gx, uniformOverride);
-        else if (draw.gx.hullGroup != 0) {
+        if (!ctx.outlineStyle.threeDS && draw.gx.hullGroup != 0) {
           const size_t at = static_cast<size_t>(&cmd - commands.data());
           if (at >= hullRunEnd)
             hullRunEnd = render_hull_run(commands, at, ctx, encodeState, renderPasses[idx].requireReadyPipelines,
@@ -1637,8 +1727,8 @@ static void render_pass_impl(const PassContext& ctx, const std::vector<RenderPas
     }
   }
 
-  if (outlines)
-    outlines->Finish();
+  if (compositePending)
+    drawComposite();
 
 #ifdef AURORA_GFX_DEBUG_GROUPS
   for (size_t i = 0; i < lastDebugGroupStack.size(); ++i) {

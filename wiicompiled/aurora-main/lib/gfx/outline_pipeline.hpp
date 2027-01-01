@@ -9,9 +9,11 @@ inline bool opaque_draw(const PipelineConfig& config) noexcept {
   return config.shaderConfig.lineMode == 0 && config.blendMode == GX_BM_NONE && config.colorUpdate;
 }
 
-// Geometry eligibility is separate from fighter ownership, which is recorded on each draw.
-inline std::optional<PipelineConfig> pipeline_config(const PipelineConfig& config, bool threeDS = false,
-                                                      uint32_t edgeMode = 0, bool flatMaterial = false) {
+// Geometry eligibility is separate from fighter ownership, which is recorded on each draw. Under 3DS outlines the
+// result is the draw's outline image pipeline (ShaderConfig::outlineImage): the body as drawn, culled as it is, with its
+// edge colour written to the image instead of its own. outline::composite draws the outline from that image, so the
+// profile's edge mode only chooses how the composite blends (render_hull packs it per draw), not this pipeline.
+inline std::optional<PipelineConfig> pipeline_config(const PipelineConfig& config, bool threeDS = false) {
   const auto& shader = config.shaderConfig;
   if (shader.lineMode != 0 || (!threeDS && shader.attrs[GX_VA_PNMTXIDX].attrType == GX_NONE) ||
       shader.attrs[GX_VA_NRM].attrType == GX_NONE || shader.zTexture != 0 || config.cullMode == GX_CULL_ALL ||
@@ -26,31 +28,18 @@ inline std::optional<PipelineConfig> pipeline_config(const PipelineConfig& confi
   if (hull.shaderConfig.shading != static_cast<uint8_t>(gx::ShadingMode::Wireframe))
     hull.shaderConfig.shading = static_cast<uint8_t>(gx::ShadingMode::Normal);
   if (threeDS) {
-    // The original edge descriptor owns both depth testing and writes, independently of the body material.
+    hull.shaderConfig.outlineImage = 1;
+    hull.msaaSamples = 1; // the outline image has one sample
     hull.depthCompare = true;
     hull.depthFunc = GX_LEQUAL;
     hull.depthUpdate = true;
-    hull.blendMode = GX_BM_BLEND;
-    hull.blendFacSrc = GX_BL_DSTCLR;
-    hull.blendFacDst = GX_BL_ZERO;
-    if (edgeMode == 1) {
-      hull.blendFacSrc = GX_BL_ONE;
-      hull.blendFacDst = GX_BL_ONE;
-    } else if (edgeMode == 2) {
-      hull.blendMode = GX_BM_NONE;
-    } else if (edgeMode == 3 || edgeMode == 5) {
-      hull.blendFacSrc = GX_BL_SRCALPHA;
-      hull.blendFacDst = GX_BL_INVSRCALPHA;
-    }
+    hull.blendMode = GX_BM_NONE;
+    hull.colorUpdate = true;
     hull.alphaUpdate = true;
     hull.dstAlpha = UINT32_MAX;
+    return hull;
   }
   hull.cullMode = config.cullMode == GX_CULL_FRONT ? GX_CULL_BACK : GX_CULL_FRONT;
-  // Mr. Game & Watch (flatMaterial) is all double-sided sheets: a double-sided shell speckles his pale border.
-  if (threeDS && config.cullMode == GX_CULL_NONE && !flatMaterial) {
-    hull.cullMode = GX_CULL_NONE;
-    hull.shaderConfig.doubleSidedHull = 1;
-  }
   return hull;
 }
 

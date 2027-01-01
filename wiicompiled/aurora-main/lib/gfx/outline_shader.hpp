@@ -11,6 +11,6 @@ struct ShaderCode {
   std::string vertex;
   std::string fragment;
 };
-std::string build_geometry(bool doubleSided);
+std::string build_geometry();
 ShaderCode build_material(const gx::ShaderConfig& config, const gx::ShaderInfo& info);
 }

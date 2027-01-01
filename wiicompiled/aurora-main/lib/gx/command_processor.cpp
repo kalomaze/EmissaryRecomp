@@ -2438,10 +2438,8 @@ struct CachedPipelineState {
   bool writesDepth = false; // a blended draw that still writes depth, as a solid surface does (Marth's cape)
   u8 simplify = 0; // Shading > Anime (1) or Minimal (2): binds its textures' simplified copies (build_bind_groups)
   gfx::PipelineRef bodyRef = 0;
-  gfx::PipelineRef metalHullRef = 0;
-  gfx::PipelineRef flatHullRef = 0;
-  gfx::PipelineRef hullRef = 0; // the outline shell's, when the draw gets one (hull_config)
-  bool hullThreeDS = false;     // hullRef is a 3DS shell (metalHullRef and flatHullRef always are)
+  gfx::PipelineRef hullRef = 0; // the outline shell's, or the 3DS outline image's, when the draw gets one (hull_config)
+  bool hullThreeDS = false;     // hullRef is a 3DS outline image draw
   u32 hullEpoch = 0;            // gfx::outline::hull_epoch() when hullRef was settled
   u32 outlineProfile = 0;
   // Shading > Invisible: a character's draw with nothing written but, under 3DS outlines, the depth and stencil its
@@ -2451,10 +2449,10 @@ struct CachedPipelineState {
 };
 
 // Shell selection is rechecked when the option switches between off and on.
-static std::optional<PipelineConfig> hull_config(const PipelineConfig& config, u32 profile, bool threeDS) {
+static std::optional<PipelineConfig> hull_config(const PipelineConfig& config, bool threeDS) {
   if (!gfx::outline::hulls_on())
     return std::nullopt;
-  return gfx::outline::pipeline_config(config, threeDS, gfx::outline::EdgeProfiles[profile].mode);
+  return gfx::outline::pipeline_config(config, threeDS);
 }
 
 static gfx::PipelineRef outline_body_pipeline(const PipelineConfig& config) {
@@ -2532,7 +2530,7 @@ static const CachedPipelineState& cached_pipeline_state(const PipelineConfig& co
         UNLIKELY { // outlines turned on or off
           entry.state.outlineProfile = gfx::outline::profile_index();
           const bool threeDS = gfx::outline::three_ds_on();
-          const auto hull = hull_config(entry.config, entry.state.outlineProfile, threeDS);
+          const auto hull = hull_config(entry.config, threeDS);
           entry.state.hullRef = hull ? gfx::pipeline_ref(*hull) : 0;
           entry.state.hullThreeDS = threeDS;
           entry.state.bodyRef = outline_body_pipeline(entry.config);
@@ -2541,15 +2539,6 @@ static const CachedPipelineState& cached_pipeline_state(const PipelineConfig& co
           entry.state.hullEpoch = hullEpoch;
         }
       settle_invisible_pipelines(entry.config, entry.state);
-      if (g_gxState.outline.metal && gfx::outline::three_ds_on() && !entry.state.metalHullRef && entry.state.hullRef) {
-        if (const auto metal = gfx::outline::pipeline_config(entry.config, true, 5))
-          entry.state.metalHullRef = gfx::pipeline_ref(*metal);
-      }
-      if (g_gxState.outline.flatMaterial && gfx::outline::three_ds_on() && !entry.state.flatHullRef &&
-          entry.state.hullRef) {
-        if (const auto flat = gfx::outline::pipeline_config(entry.config, true, 2, true))
-          entry.state.flatHullRef = gfx::pipeline_ref(*flat);
-      }
     return entry.state;
   }
 
@@ -2568,17 +2557,9 @@ static const CachedPipelineState& cached_pipeline_state(const PipelineConfig& co
   };
   entry.state.outlineProfile = gfx::outline::profile_index();
   const bool threeDS = gfx::outline::three_ds_on();
-  if (const auto hull = hull_config(config, entry.state.outlineProfile, threeDS)) {
+  if (const auto hull = hull_config(config, threeDS)) {
     entry.state.hullRef = gfx::pipeline_ref(*hull);
     entry.state.hullThreeDS = threeDS;
-  }
-  if (g_gxState.outline.metal && gfx::outline::three_ds_on()) {
-    if (const auto metal = gfx::outline::pipeline_config(config, true, 5))
-      entry.state.metalHullRef = gfx::pipeline_ref(*metal);
-  }
-  if (g_gxState.outline.flatMaterial && gfx::outline::three_ds_on() && entry.state.hullRef) {
-    if (const auto flat = gfx::outline::pipeline_config(config, true, 2, true))
-      entry.state.flatHullRef = gfx::pipeline_ref(*flat);
   }
   entry.state.bodyRef = outline_body_pipeline(config);
   entry.state.hullEpoch = hullEpoch;
@@ -3864,9 +3845,8 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, g
     instanceCount = vtxCount;
   }
   const bool opaque = g_gxState.outline.pass == 1 || (g_gxState.outline.pass == 0 && pipelineState.opaque);
-  // A 3DS shell on a translucent-pass draw that writes depth: a fighter's cape or cloth, which the game draws blended
-  // but as a solid surface. Its shell is drawn after it (PassEncoder flushes at each non-opaque draw), behind the depth
-  // it wrote, so only its silhouette shows. Effects and decals, which write no depth, stay without one.
+  // A 3DS outline on a translucent-pass draw that writes depth: a fighter's cape or cloth, which the game draws blended
+  // but as a solid surface. Effects and decals, which write no depth, stay without one.
   const bool solidTranslucent = !opaque && pipelineState.writesDepth;
   const bool edgeBody = g_gxState.outline.character && opaque;
   // The memo above was resolved with this mode, so its invisible pipelines are settled (settle_invisible_pipelines).
@@ -3878,7 +3858,7 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, g
   const bool flatEdge = threeDS && g_gxState.outline.flatMaterial;
   const gfx::PipelineRef hullPipeline =
       g_gxState.outline.character && (!threeDS || opaque || solidTranslucent)
-          ? (metalEdge ? pipelineState.metalHullRef : (flatEdge ? pipelineState.flatHullRef : pipelineState.hullRef))
+          ? pipelineState.hullRef
           : 0;
   const bool hullThreeDS = metalEdge || flatEdge || pipelineState.hullThreeDS;
   gfx::Range outlineNormals{};

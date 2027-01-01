@@ -2,6 +2,7 @@
 #include "gfx/outline_pipeline.hpp"
 #include "gx/command_processor.hpp"
 #include "gfx/outline_state.hpp"
+#include "gfx/outline_pass.hpp"
 #include <dolphin/gx/GXCommandList.h>
 #include <dolphin/gx/GXAurora.h>
 
@@ -22,20 +23,17 @@ int main() {
     for (const auto cull : {GX_CULL_NONE, GX_CULL_FRONT, GX_CULL_BACK}) {
         model.cullMode = cull;
         const auto hull = aurora::gfx::outline::pipeline_config(model, true);
-        if (!check(hull.has_value() && hull->shaderConfig.outlineHull == 2 && hull->depthFunc == GX_LEQUAL &&
-                       hull->blendFacSrc == GX_BL_DSTCLR && hull->blendFacDst == GX_BL_ZERO &&
-                       hull->cullMode == (cull == GX_CULL_NONE    ? GX_CULL_NONE
-                                          : cull == GX_CULL_FRONT ? GX_CULL_BACK
-                                                                  : GX_CULL_FRONT) &&
-                       hull->shaderConfig.doubleSidedHull == (cull == GX_CULL_NONE),
-                   "opaque skinned model did not get the opposite-cull shell (a double-sided one, an unculled one)"))
+        if (!check(hull.has_value() && hull->shaderConfig.outlineHull == 2 && hull->shaderConfig.outlineImage &&
+                       hull->depthFunc == GX_LEQUAL && hull->blendMode == GX_BM_NONE && hull->msaaSamples == 1 &&
+                       hull->cullMode == cull,
+                   "opaque skinned model did not get an unblended outline image draw, culled as the body"))
             return 1;
         if (!check(!model.shaderConfig.outlineHull && model.cullMode == cull,
                    "shell selection modified the game's original draw")) return 1;
-        const auto flat = aurora::gfx::outline::pipeline_config(model, true, 2, true);
-        if (!check(flat.has_value() && !flat->shaderConfig.doubleSidedHull &&
-                       flat->cullMode == (cull == GX_CULL_FRONT ? GX_CULL_BACK : GX_CULL_FRONT),
-                   "a flat-material model (Mr. Game & Watch) got a double-sided shell"))
+        const auto classic = aurora::gfx::outline::pipeline_config(model);
+        if (!check(classic.has_value() && classic->shaderConfig.outlineHull == 1 && !classic->shaderConfig.outlineImage &&
+                       classic->cullMode == (cull == GX_CULL_FRONT ? GX_CULL_BACK : GX_CULL_FRONT),
+                   "the classic shell lost its opposite culling"))
             return 1;
     }
     for (int reason = 1; reason < 6; ++reason) {
@@ -200,23 +198,40 @@ int main() {
     if (!check(state.outline.worldNormals.empty() && state.outline.worldValid.empty(),
                "clearing the world palette retained prior fighter metadata"))
         return 1;
-    for (uint32_t mode = 0; mode < 6; ++mode) {
-        const auto hull = aurora::gfx::outline::pipeline_config(model, true, mode);
-        if (!check(bool(hull), "valid edge mode was excluded"))
+    // Each profile's edge mode picks how the outline is composited, and its size at the draw's distance its width.
+    using namespace aurora::gfx::outline;
+    const aurora::gfx::OutlineStyle thick{1.f, 0.f, true};
+    for (uint32_t profile = 0; profile < EdgeProfiles.size(); ++profile) {
+        DrawData draw{};
+        draw.outline.profile = profile;
+        draw.outline.distance = EdgeProfiles[profile].distance[0];
+        const auto edge = edge_setting(draw, thick);
+        const uint32_t mode = EdgeProfiles[profile].mode;
+        const auto blend = mode == 0 || mode == 4 ? CompositeMultiply : mode == 1 ? CompositeAdd : CompositeOpaque;
+        if (!check(edge.blend == blend, "a profile's edge mode has the wrong composite blend"))
             return 1;
-        if (mode == 0 || mode == 4) {
-            if (!check(hull->blendFacSrc == GX_BL_DSTCLR && hull->blendFacDst == GX_BL_ZERO,
-                       "multiply mode has wrong factors"))
-                return 1;
-        } else if (mode == 1) {
-            if (!check(hull->blendFacSrc == GX_BL_ONE && hull->blendFacDst == GX_BL_ONE, "add mode has wrong factors"))
-                return 1;
-        } else if (mode == 2) {
-            if (!check(hull->blendMode == GX_BM_NONE, "opaque mode still blends"))
-                return 1;
-        } else if (!check(hull->blendFacSrc == GX_BL_SRCALPHA && hull->blendFacDst == GX_BL_INVSRCALPHA,
-                          "alpha mode has wrong factors"))
+        if (!check(edge.width == EdgeProfiles[profile].distance[1], "a profile's near width is not its near size"))
+            return 1;
+        draw.outline.distance = EdgeProfiles[profile].distance[2] * 2.f;
+        if (!check(edge_setting(draw, thick).width == EdgeProfiles[profile].distance[3],
+                   "a profile's far width is not its far size"))
             return 1;
     }
+    DrawData metal{};
+    metal.outline.metal = true;
+    const auto metalEdge = edge_setting(metal, {0.66f, 0.f, true});
+    if (!check(metalEdge.blend == CompositeTranslucent && metalEdge.width == EdgeProfiles[0].distance[1],
+               "metal's edge lost its blend or its width floor of 1"))
+        return 1;
+    DrawData flat{};
+    flat.outline.profile = 0;
+    flat.outline.flatMaterial = true;
+    if (!check(edge_setting(flat, thick).blend == CompositeOpaque, "a flat-material model's edge is not opaque"))
+        return 1;
+    DrawData team{};
+    team.outline.teamBattle = true;
+    if (!check(edge_setting(team, {0.66f, 0.f, true}).width == 1.25f * EdgeProfiles[0].distance[1],
+               "team battles lost their outline width"))
+        return 1;
     return 0;
 }

@@ -1,5 +1,7 @@
 #include "outline_state.hpp"
 #include "outline_pass.hpp"
+#include "../gpu/gpu.hpp"
+#include "../gpu/shader.hpp"
 #include "outline_shader.hpp"
 #include "../gx/shader_expressions.hpp"
 #include "../gx/shader_info.hpp"
@@ -10,7 +12,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <map>
 #include <mutex>
+#include <tuple>
 
 namespace aurora::gfx::outline {
 namespace {
@@ -76,13 +80,33 @@ void set_3ds_profile(uint32_t profile) noexcept {
     g_hullEpoch.fetch_add(1, std::memory_order_acq_rel);
 }
 
+EdgeSetting edge_setting(const gx::DrawData& draw, const OutlineStyle& style) noexcept {
+  const auto& profile = EdgeProfiles[draw.outline.profile];
+  // As render_hull's uniforms: team battles' width, metal's floor of 1, then the edge mode.
+  float width = draw.outline.teamBattle ? 1.25f : style.width;
+  uint32_t mode = draw.outline.flatMaterial ? 2 : profile.mode;
+  if (draw.outline.metal) {
+    width = std::max(width, 1.f);
+    mode = 5;
+  }
+  const float t = std::clamp((draw.outline.distance - profile.distance[0]) /
+                                 std::max(profile.distance[2] - profile.distance[0], 1e-6f),
+                             0.f, 1.f);
+  const auto blend = mode == 0 || mode == 4 ? CompositeMultiply
+                     : mode == 1            ? CompositeAdd
+                     : mode == 5            ? CompositeTranslucent
+                                            : CompositeOpaque;
+  return {blend, width * std::lerp(profile.distance[1], profile.distance[3], t)};
+}
+
 void render_hull(const gx::DrawData& data, const PassContext& ctx, gx::DrawEncodeState& state, bool requireReady,
                  const Range* uniformOverride) {
-  // The draw's shell pipeline was picked when the draw was recorded on the GX thread, and the frame worker encodes it
+  // The draw's outline pipeline was picked when the draw was recorded on the GX thread, and the frame worker encodes it
   // later (an interpolated frame several times). The options menu can change the outlines in between: from THICKEST
-  // its right arrow turns them OFF. Draw the shell by the kind it was recorded as: a 3DS shell drawn without its vertex
-  // textures bound sends null descriptors, which NVIDIA's Vulkan driver crashes on (nvoglv64 read at 0xF0). And skip
-  // a shell recorded for the other setting than the frame is encoded with (ctx.outlineStyle, sealed with the frame).
+  // its right arrow turns them OFF. Draw the outline by the kind it was recorded as: a 3DS image draw without its
+  // vertex textures bound sends null descriptors, which NVIDIA's Vulkan driver crashes on (nvoglv64 read at 0xF0). And
+  // skip one recorded for the other setting than the frame is encoded with (ctx.outlineStyle, sealed with the frame).
+  // A classic shell is drawn on the pass; a 3DS draw into the pass's outline image (outline_pass.hpp).
   const bool threeDS = data.outline.threeDS;
   if (threeDS != ctx.outlineStyle.threeDS)
     return;
@@ -159,6 +183,10 @@ void render_hull(const gx::DrawData& data, const PassContext& ctx, gx::DrawEncod
       edgeUniforms[11] = 220.f / 255.f;
       edgeUniforms[12] = 5.f;
     }
+    // The image's alpha (build_material).
+    const auto edge = edge_setting(data, ctx.outlineStyle);
+    const auto steps = std::clamp(std::lround(edge.width * WidthSteps), 0l, 63l);
+    edgeUniforms[2] = float(uint32_t(edge.blend) << 6 | uint32_t(steps)) / 255.f;
     SDL_PushGPUVertexUniformData(ctx.cmd, 1, edgeUniforms.data(), sizeof(edgeUniforms));
     SDL_PushGPUFragmentUniformData(ctx.cmd, 1, edgeUniforms.data(), sizeof(edgeUniforms));
   } else {
@@ -171,7 +199,7 @@ void render_hull(const gx::DrawData& data, const PassContext& ctx, gx::DrawEncod
   if (threeDS) {
     if (!bind_pipeline(hull.pipeline, ctx, state.currentPipeline, requireReady))
       return;
-    // The 3DS shell's vertex shader declares every texture slot. A draw that samples no texture (Game & Watch) has no
+    // The 3DS image draw's vertex shader declares every texture slot. A draw that samples no texture (Game & Watch) has no
     // bind group, and Vulkan's vertex slots start each render pass empty: an unbound slot is a null descriptor, which
     // NVIDIA's driver crashes on (nvoglv64 read at 0xF0). The empty textures fill those slots, as for the fragment stage.
     const auto& textures = data.bindGroups.resolvedTextureBindGroup != nullptr
@@ -422,54 +450,22 @@ static std::string edge_diffuse_bake(const ShaderConfig& config, const ShaderInf
 }
 
 
-std::string build_geometry(bool doubleSided) {
-  std::string code;
-
-    // Recovered distance profile, normalized to the 3DS's 240-line viewport. The push is in view units, sized so
-    // that the perspective divide by the model's distance leaves a share of the picture's height. An orthographic
-    // projection (GX's w row 0 0 0 1) divides by nothing: Brawl draws an off-screen fighter's bubble that way, from 50
-    // units, and the distance in the push made the shell over half the bubble's height (bug report #924). There the
-    // push leaves the distance out, for the same share of the picture.
-    code +=
-        "\n    bool edge_ortho = abs(ubuf.proj[3].z) < 1e-6;"
-        "\n    float edge_dist = max(hull.params.y, 0.0);"
-        "\n    float edge_t = clamp((edge_dist - hull.edge_range.x) / max(hull.edge_range.z - hull.edge_range.x, "
-        "1e-6), 0.0, 1.0);"
-        "\n    float edge_size = mix(hull.edge_range.y, hull.edge_range.w, edge_t);"
-        "\n    float edge_push = hull.params.x * edge_size * (edge_ortho ? 1.0 : edge_dist) / "
-        "(120.0 * max(abs(ubuf.proj[1].y), 1e-6));"
-        "\n    vec3 edge_source = trunc(clamp(in_nrm, vec3(-1.0), vec3(1.0)) * 127.0) / 127.0;"
-        "\n    if (hull.params.w > 0.0) edge_source = raw_fetch_f32_3(BUFSEL(abuf), uint(hull.params.z) + vidx * 12u, "
-        "true);"
-        "\n    vec3 edge_raw = vec4(edge_source, 0.0) * ubuf.postex_mtx[in_pnmtxidx];"
-        "\n    float edge_z = dot(edge_raw, hull.depth_axis.xyz);"
-        "\n    float edge_scale = hull.depth_axis.w < 0.0 ? min(hull.depth_axis.w, -1e-6) : max(hull.depth_axis.w, "
-        "1e-6);"
-        "\n    vec3 edge_unflattened = edge_raw + hull.depth_axis.xyz * (edge_z * (1.0 / edge_scale - 1.0));"
-        "\n    if ((uint(hull.control.z) & (1u << in_pnmtxidx)) != 0u) {"
-        "\n      uint world_base = uint(hull.control.y) + in_pnmtxidx * 36u;"
-        "\n      edge_unflattened = vec3(dot(raw_fetch_f32_3(BUFSEL(abuf), world_base, true), edge_source),"
-        "\n                              dot(raw_fetch_f32_3(BUFSEL(abuf), world_base + 12u, true), edge_source),"
-        "\n                              dot(raw_fetch_f32_3(BUFSEL(abuf), world_base + 24u, true), edge_source));"
-        "\n    }"
-        "\n    vec3 edge_nrm = edge_raw * inversesqrt(dot(edge_unflattened, edge_unflattened) + 0.00390625);";
-  if (doubleSided) {
-    // A sheet seen from its front: push its shell back, away from the camera, as its other side would be.
-    code += "\n    if (dot(edge_raw, mv_pos) < 0.0) edge_nrm = -edge_nrm;";
-  }
-  code +=
-        "\n    out_pos = vec4(mv_pos + edge_nrm * edge_push, 1.0) * ubuf.proj;"
-        "\n    out_pos.xy += out_pos.w * gx_pixel_center_correction;";
-    const float depthSign = UseReversedZ ? 1.0f : -1.0f;
-    code += fmt::format(
-        "\n    float edge_bias = edge_dist <= 1.0 ? 0.125 : (edge_dist <= 70.0 ? 0.11 : (edge_dist <= 200.0 ? 0.05 : "
-        "0.03));"
-        "\n    float edge_near = abs(ubuf.proj[2].w) / max(abs(ubuf.proj[2].z + {}), 1e-6);"
-        // Perspective: the shell's depth goes back by edge_bias / 12 of its distance once divided by w. Orthographic
-        // has no divide: the same view-space distance through the projection's depth scale.
-        "\n    if (edge_ortho) edge_near = edge_dist * abs(ubuf.proj[2].z);"
-        "\n    out_pos.z += {} * edge_bias * edge_near / 12.0 * hull.control.w;",
-        UseReversedZ ? "1.0" : "0.0", depthSign);
+// The 3DS outline image draw (ShaderConfig::outlineImage): the body where it is, its depth sent back as far as the
+// 3DS shell's was, so composite's outline from it is drawn only where nothing of the model is in front.
+std::string build_geometry() {
+  std::string code =
+      "\n    bool edge_ortho = abs(ubuf.proj[3].z) < 1e-6;"
+      "\n    float edge_dist = max(hull.params.y, 0.0);";
+  const float depthSign = UseReversedZ ? 1.0f : -1.0f;
+  code += fmt::format(
+      "\n    float edge_bias = edge_dist <= 1.0 ? 0.125 : (edge_dist <= 70.0 ? 0.11 : (edge_dist <= 200.0 ? 0.05 : "
+      "0.03));"
+      "\n    float edge_near = abs(ubuf.proj[2].w) / max(abs(ubuf.proj[2].z + {}), 1e-6);"
+      // Perspective: the depth goes back by edge_bias / 12 of its distance once divided by w. Orthographic has no
+      // divide: the same view-space distance through the projection's depth scale.
+      "\n    if (edge_ortho) edge_near = edge_dist * abs(ubuf.proj[2].z);"
+      "\n    out_pos.z += {} * edge_bias * edge_near / 12.0 * hull.control.w;",
+      UseReversedZ ? "1.0" : "0.0", depthSign);
   return code;
 }
 
@@ -556,114 +552,199 @@ ShaderCode build_material(const ShaderConfig& config, const ShaderInfo& info) {
           "\n    float edge_tint = clamp(ubuf.kcolor0.r, 0.0, 1.0);"
           "\n    out_color = vec4(mix(out_color.rgb, ubuf.tevreg2.rgb, edge_tint), mix(out_color.a, 1.0, edge_tint));";
     }
-    // Opaque edge mode replaces framebuffer alpha with zero, including during a hit flash.
-    code.fragment += "\n    if (edge_mode == 2u) out_color.a = 0.0;";
+    // The image keeps the edge colour, and in alpha how composite blends it and its width (render_hull's
+    // params.z). A blended edge (modes 3 and 5) is kept premultiplied.
+    code.fragment +=
+        "\n    if (edge_mode == 3u || edge_mode == 5u) out_color.rgb *= out_color.a;"
+        "\n    out_color = vec4(clamp(out_color.rgb, vec3(0.0), vec3(1.0)), hull.params.z);";
   return code;
 }
 } // namespace aurora::gfx::outline
 
 namespace aurora::gfx::outline {
-PassEncoder::PassEncoder(const PassContext& context, gx::DrawEncodeState& state,
-                         std::shared_ptr<Continuation> saved, bool ready, bool keep, StagingSizes sizes)
-: ctx(context), encodeState(state), continuation(std::move(saved)), requireReady(ready), retain(keep),
-  stagingSizes(sizes), storageBuffers{g_vertexBuffer->handle, g_storageBuffer->handle},
-  viewport{0.f, 0.f, float(ctx.targetWidth), float(ctx.targetHeight), 0.f, 1.f},
-  scissor{0, 0, int(ctx.targetWidth), int(ctx.targetHeight)} {
-  SDL_SetGPUStencilReference(ctx.pass, 100);
+namespace {
+std::mutex g_imageMutex;
+std::map<std::pair<uint32_t, uint32_t>, ImageTargets> g_imageTargets;
+std::map<std::tuple<int, int, int, bool>, gpu::GraphicsPipeline> g_compositePipelines;
+gpu::Sampler g_imageSampler;
+
+// Eight directions from the pixel, `count` steps of `step` pixels out along each. A covered pixel where the depth
+// jumps forward from the step before it (the background, or a surface it passes in front of) is an edge of what covers
+// it: the nearest such edge whose outline reaches this far gives the pixel its outline, and the pass's depth test keeps
+// that behind whatever is in front. A smooth surface turning away (a rounded part's rim) has no jump, so the outline
+// stays outside the silhouette, as the 3DS shell's back faces did.
+std::string composite_body() {
+  std::string taps;
+  constexpr float D = 0.70710678f;
+  const std::array<std::array<float, 2>, 8> dirs{{{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {D, D}, {-D, D}, {D, -D}, {-D, -D}}};
+  const char* nearer = gx::UseReversedZ ? ">" : "<";
+  // In front by more than the 3DS shell's depth offset at a fighter's usual distance (build_geometry's 0.11 / 12 of
+  // it), in reversed depth (near / z) or in one minus forward depth.
+  const std::string jump = gx::UseReversedZ
+                               ? fmt::format("d > prev * {:.6f} + 1e-7", 1.0f + JumpShare)
+                               : fmt::format("(1.0 - d) > (1.0 - prev) * {:.6f} + 1e-7", 1.0f + JumpShare);
+  for (const auto& dir : dirs) {
+    taps += fmt::format(R"(
+  prev = d0;
+  for (int k = 1; k <= count; ++k) {{
+    float s = float(k) * edge.params.y;
+    ivec2 q = clamp(p + ivec2(floor(vec2({:.6f}, {:.6f}) * s + vec2(0.5))), ivec2(0), dims - ivec2(1));
+    float d = LOAD_DEPTH(edep, q);
+    bool jump = {};
+    prev = d;
+    if (jump && d {} best) {{
+      vec4 c = LOAD(ecol, q);
+      uint bits = uint(c.a * 255.0 + 0.5);
+      float w = float(bits & 63u) * edge.params.x;
+      if (w > 0.0 && s <= max(w, 1.0)) {{
+        best = d;
+        bestColor = c;
+        hit = true;
+      }}
+    }}
+  }})",
+                        dir[0], dir[1], jump, nearer);
+  }
+  return fmt::format(R"(
+  ivec2 dims = ivec2(DIMS(ecol));
+  ivec2 p = clamp(ivec2(frag_pos.xy), ivec2(0), dims - ivec2(1));
+  float d0 = LOAD_DEPTH(edep, p);
+  float best = d0;
+  float prev = d0;
+  int count = int(edge.params.z);
+  bool hit = false;
+  vec4 bestColor = vec4(0.0);{}
+  if (!hit) {{ DISCARD; }}
+  uint blend = uint(bestColor.a * 255.0 + 0.5) >> 6;
+  if ((blend == {}u) != (edge.params.w == 0.0)) {{ DISCARD; }}
+  vec4 color = vec4(bestColor.rgb, 1.0);
+  if (blend == {}u) color.a = {:.6f};
+  else if (blend == {}u) color.a = 0.0;
+  out_color = color;
+  out_depth = best;)",
+                     taps, uint32_t(CompositeMultiply), uint32_t(CompositeTranslucent), MetalAlpha,
+                     uint32_t(CompositeAdd));
 }
 
-void PassEncoder::BeforeDraw(const gx::DrawData* draw, const Range* uniforms) {
-  if (!draw || !draw->outline.opaque)
-    Flush();
-  if (draw && draw->hullPipeline != 0 && pipeline_would_bind(draw->pipeline, requireReady))
-    hulls.push_back({draw, uniforms, viewport, scissor});
+// `multiply`: the colour under the edge times the edge's; otherwise a premultiplied edge over it (opaque, metal's
+// alpha, or added with alpha 0).
+gpu::GraphicsPipeline create_composite(SDL_GPUSampleCount samples, SDL_GPUTextureFormat depthFormat, bool multiply) {
+  const gpu::shader::Interface vs{.stage = SDL_GPU_SHADERSTAGE_VERTEX};
+  constexpr std::string_view vsBody = R"(
+  vec2 v = vidx == 0u ? vec2(-1.0, 1.0) : (vidx == 1u ? vec2(-1.0, -3.0) : vec2(3.0, 1.0));
+  out_pos = vec4(v, 0.0, 1.0);)";
+  const gpu::shader::Interface fs{
+      .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
+      // x: target pixels per 3DS pixel step of the image's width (1/WidthSteps), y: the search's step in pixels,
+      // z: its steps, w: 0 for the multiplied edges, 1 for the others
+      .uniforms = {{"edge", "vec4 params;"}},
+      .textures = {{"ecol", gpu::shader::TextureKind::Float}, {"edep", gpu::shader::TextureKind::Depth}},
+      .writesDepth = true,
+  };
+  const auto vertex = gpu::shader::create(vs, {}, vsBody, "Outline composite vertex");
+  const auto fragment = gpu::shader::create(fs, {}, composite_body(), "Outline composite fragment");
+  if (!vertex || !fragment)
+    return nullptr;
+  const SDL_GPUColorTargetDescription colorTarget{
+      .format = gpu::g_graphicsConfig.surfaceFormat,
+      .blend_state =
+          SDL_GPUColorTargetBlendState{
+              .src_color_blendfactor = multiply ? SDL_GPU_BLENDFACTOR_DST_COLOR : SDL_GPU_BLENDFACTOR_ONE,
+              .dst_color_blendfactor = multiply ? SDL_GPU_BLENDFACTOR_ZERO : SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+              .color_blend_op = SDL_GPU_BLENDOP_ADD,
+              .src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO,
+              .dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE,
+              .alpha_blend_op = SDL_GPU_BLENDOP_ADD,
+              .color_write_mask = SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G | SDL_GPU_COLORCOMPONENT_B,
+              .enable_blend = true,
+              .enable_color_write_mask = true,
+          },
+  };
+  const SDL_GPUGraphicsPipelineCreateInfo info{
+      .vertex_shader = vertex->handle,
+      .fragment_shader = fragment->handle,
+      .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+      .rasterizer_state = {.fill_mode = SDL_GPU_FILLMODE_FILL, .cull_mode = SDL_GPU_CULLMODE_NONE, .enable_depth_clip = true},
+      .multisample_state = {.sample_count = samples},
+      .depth_stencil_state =
+          {
+              .compare_op = gx::UseReversedZ ? SDL_GPU_COMPAREOP_GREATER_OR_EQUAL : SDL_GPU_COMPAREOP_LESS_OR_EQUAL,
+              .enable_depth_test = true,
+              .enable_depth_write = false,
+          },
+      .target_info =
+          {
+              .color_target_descriptions = &colorTarget,
+              .num_color_targets = 1,
+              .depth_stencil_format = depthFormat,
+              .has_depth_stencil_target = true,
+          },
+  };
+  return gpu::create_graphics_pipeline(info, "Outline composite");
+}
+} // namespace
+
+const ImageTargets& image_targets(uint32_t width, uint32_t height) {
+  std::lock_guard lock{g_imageMutex};
+  auto& entry = g_imageTargets[{width, height}];
+  if (!entry.color) {
+    entry.color = gpu::create_texture_2d(width, height, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                                         SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                                         "Outline image");
+    entry.depth = gpu::create_texture_2d(width, height, gpu::g_graphicsConfig.depthFormat,
+                                         SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                                         "Outline image depth");
+  }
+  return entry;
 }
 
-void PassEncoder::Flush() {
-  const bool retained = continuation && !continuation->batches.empty();
-  if (retained) {
-    for (auto& batch : continuation->batches) {
-      const std::array buffers{batch.vertices->handle, batch.storage->handle};
-      SDL_BindGPUVertexStorageBuffers(ctx.pass, 0, buffers.data(), buffers.size());
-      const SDL_GPUBufferBinding indices{batch.indices->handle, 0};
-      SDL_BindGPUIndexBuffer(ctx.pass, &indices, SDL_GPU_INDEXELEMENTSIZE_16BIT);
-      encodeState = {};
-      encodeState.indexBufferBound = true;
-      for (auto& saved : batch.draws) {
-        SDL_SetGPUViewport(ctx.pass, &saved.viewport);
-        SDL_SetGPUScissor(ctx.pass, &saved.scissor);
-        auto savedCtx = ctx;
-        savedCtx.uniforms = saved.uniforms.data();
-        saved.draw.bindGroups.resolvedTextureBindGroup = &saved.textures;
-        outline::render_hull(saved.draw, savedCtx, encodeState, true, nullptr);
-      }
+void composite(const PassContext& ctx, const ImageTargets& targets, SDL_GPUSampleCount samples,
+               SDL_GPUTextureFormat depthFormat, uint32_t blends, float maxWidth) {
+  const float scale = float(ctx.targetHeight) / 240.0f; // the 3DS's 240 lines to the target's
+  const float reach = maxWidth * scale;
+  if (reach <= 0.f || !targets.color || !targets.depth)
+    return;
+  std::array<gpu::GraphicsPipeline, 2> pipelines;
+  {
+    std::lock_guard lock{g_imageMutex};
+    for (const bool multiply : {true, false}) {
+      auto& slot = g_compositePipelines[{int(samples), int(depthFormat), int(gpu::g_graphicsConfig.surfaceFormat), multiply}];
+      if (!slot)
+        slot = create_composite(samples, depthFormat, multiply);
+      pipelines[multiply ? 0 : 1] = slot;
     }
-    continuation->batches.clear();
-    SDL_BindGPUVertexStorageBuffers(ctx.pass, 0, storageBuffers.data(), storageBuffers.size());
-    const SDL_GPUBufferBinding indices{g_indexBuffer->handle, 0};
-    SDL_BindGPUIndexBuffer(ctx.pass, &indices, SDL_GPU_INDEXELEMENTSIZE_16BIT);
-    encodeState = {};
-    encodeState.indexBufferBound = true;
-  }
-  for (const auto& hull : hulls) {
-    SDL_SetGPUViewport(ctx.pass, &hull.viewport);
-    SDL_SetGPUScissor(ctx.pass, &hull.scissor);
-    outline::render_hull(*hull.draw, ctx, encodeState, requireReady, hull.uniforms);
-  }
-  if (!hulls.empty() || retained) {
-    SDL_SetGPUViewport(ctx.pass, &viewport);
-    SDL_SetGPUScissor(ctx.pass, &scissor);
-    hulls.clear();
-  }
-}
-
-void PassEncoder::Finish() {
-  const auto& emptyTextures = *gx::g_emptyTextureBindings;
-  if (retain) {
-    if (!hulls.empty()) {
-      auto& batch = continuation->batches.emplace_back();
-      batch.sizes = stagingSizes;
-      batch.vertices =
-          gpu::create_buffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-                             static_cast<uint32_t>(std::max<uint64_t>(batch.sizes[0], 4)), "Outline vertices");
-      batch.indices = gpu::create_buffer(
-          SDL_GPU_BUFFERUSAGE_INDEX, static_cast<uint32_t>(std::max<uint64_t>(batch.sizes[2], 4)), "Outline indices");
-      batch.storage =
-          gpu::create_buffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-                             static_cast<uint32_t>(std::max<uint64_t>(batch.sizes[3], 4)), "Outline attributes");
-      for (const auto& hull : hulls) {
-        auto& saved = batch.draws.emplace_back();
-        saved.draw = *hull.draw;
-        const auto range = hull.uniforms ? *hull.uniforms : hull.draw->uniformRange;
-        const auto* data = static_cast<const uint8_t*>(ctx.uniform(range));
-        saved.uniforms.assign(data, data + range.size);
-        saved.draw.uniformRange = {0, range.size};
-        saved.textures = hull.draw->bindGroups.resolvedTextureBindGroup
-                             ? *hull.draw->bindGroups.resolvedTextureBindGroup
-                             : emptyTextures;
-        saved.viewport = hull.viewport;
-        saved.scissor = hull.scissor;
-      }
+    if (!g_imageSampler) {
+      const SDL_GPUSamplerCreateInfo info{
+          .min_filter = SDL_GPU_FILTER_NEAREST,
+          .mag_filter = SDL_GPU_FILTER_NEAREST,
+          .mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST,
+          .address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+          .address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+          .address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+      };
+      g_imageSampler = gpu::create_sampler(info);
     }
-  } else {
-    Flush();
   }
-}
-
-void Continuation::CopyBuffers(gpu::Encoder& cmd) {
-  for (auto& batch : batches) {
-    if (batch.copied)
+  if (!g_imageSampler)
+    return;
+  const SDL_GPUViewport viewport{0.f, 0.f, float(ctx.targetWidth), float(ctx.targetHeight), 0.f, 1.f};
+  SDL_SetGPUViewport(ctx.pass, &viewport);
+  const SDL_Rect scissor{0, 0, int(ctx.targetWidth), int(ctx.targetHeight)};
+  SDL_SetGPUScissor(ctx.pass, &scissor);
+  const std::array bindings{SDL_GPUTextureSamplerBinding{targets.color->handle, g_imageSampler->handle},
+                            SDL_GPUTextureSamplerBinding{targets.depth->handle, g_imageSampler->handle}};
+  // At most eight steps out each way: a pixel apart, or further for a wide outline on a large target.
+  const float count = std::min(std::ceil(reach), 8.f);
+  for (const bool multiply : {true, false}) {
+    const auto& pipeline = pipelines[multiply ? 0 : 1];
+    const bool wanted = multiply ? (blends & 1u << CompositeMultiply) != 0 : (blends & ~(1u << CompositeMultiply)) != 0;
+    if (!wanted || !pipeline)
       continue;
-    const std::array sources{g_vertexBuffer, g_indexBuffer, g_storageBuffer};
-    const std::array destinations{batch.vertices, batch.indices, batch.storage};
-    const std::array sizes{batch.sizes[0], batch.sizes[2], batch.sizes[3]};
-    auto* copyPass = cmd.copy_pass();
-    for (size_t j = 0; j < sources.size(); ++j)
-      if (sizes[j]) {
-        const SDL_GPUBufferLocation src{sources[j]->handle, 0}, dst{destinations[j]->handle, 0};
-        SDL_CopyGPUBufferToBuffer(copyPass, &src, &dst, static_cast<uint32_t>(sizes[j]), false);
-      }
-    batch.copied = true;
+    SDL_BindGPUGraphicsPipeline(ctx.pass, pipeline->handle);
+    SDL_BindGPUFragmentSamplers(ctx.pass, 0, bindings.data(), bindings.size());
+    const std::array<float, 4> params{scale / WidthSteps, std::max(reach / count, 1.f), count, multiply ? 0.f : 1.f};
+    SDL_PushGPUFragmentUniformData(ctx.cmd, 0, params.data(), sizeof(params));
+    SDL_DrawGPUPrimitives(ctx.pass, 3, 1, 0, 0);
   }
 }
 } // namespace aurora::gfx::outline
