@@ -872,6 +872,8 @@ VulkanDeviceFacts read_dxgi_device_facts(const std::string& name) {
 bool adapter_integrated() noexcept {
 #if defined(__APPLE__) && defined(__aarch64__)
   return true;  // Apple silicon: one memory for CPU and GPU
+#elif defined(__APPLE__)
+  return contains_ignore_case(g_adapterName, "intel");  // An Intel Mac's: no facts are read from Metal
 #else
   return g_deviceFacts.integrated;
 #endif

@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+from platform import machine
 import re
 import shutil
 import subprocess
@@ -33,7 +34,11 @@ PLATFORMS = {
     'windows': {'asset': '{p}-{tag}-Windows.zip', 'program': 'WiiCompiled.exe'},
     'linux': {'asset': '{p}-{tag}-Linux.tar.gz', 'program': 'WiiCompiled'},
     'macos': {'asset': '{p}-{tag}-macOS.tar.gz', 'program': 'Emissary.app/Contents/MacOS/Emissary'},  # Apple silicon
+    # Intel Macs. Its name must not end in -macOS.tar.gz: launchers and Brawl Online's servers find the Apple silicon
+    # download by that ending.
+    'macos-x64': {'asset': '{p}-{tag}-macOS-x64.tar.gz', 'program': 'Emissary.app/Contents/MacOS/Emissary'},
 }
+MAC_CPUS = {'macos': 'arm64', 'macos-x64': 'x86_64'}
 # The Windows engine for processors without AVX2/FMA (x86-64-v2), made with the windows platform: only those processors
 # need it, so it is a download of its own, unzipped over the Windows one (Brawl Online's launcher fetches it when the
 # loader's `WiiCompiled.exe --engine` names it). Its name must not end in -Windows.zip: launchers and Brawl Online's
@@ -108,7 +113,8 @@ def build_linux(args, tag, commit, out: Path):
 
 def build_macos(args, tag, commit, out: Path):
     """The macOS program, built from the commit on this Mac (tools/release-macos.sh); its files go to out. A release
-    with Windows too is packaged on the Windows machine: copy out (dist/<tag>/macos-native) there and --skip-build."""
+    with Windows too is packaged on the Windows machine: copy out (dist/<tag>/macos-native, an Intel Mac's
+    macos-x64-native) there and --skip-build."""
     out.mkdir(parents=True, exist_ok=True)
     log('macOS program')
     run('bash', TOOLS / 'release-macos.sh', ROOT, args.game.resolve(), out, str(args.jobs), tag, commit)
@@ -303,7 +309,8 @@ def main():
     parser.add_argument('--tag', help='the release tag (default: v<VERSION>[-<prerelease>])')
     parser.add_argument('--prerelease', help='a prerelease of VERSION: rc.1 makes v<VERSION>-rc.1')
     parser.add_argument('--platforms', default='windows,linux',
-                        help='comma-separated: windows, linux, macos (macos builds on a Mac)')
+                        help='comma-separated: windows, linux, macos, macos-x64 (each macOS one builds on a Mac of its kind: '
+                             'Apple silicon, Intel)')
     parser.add_argument('--jobs', type=int, default=6, help='compile jobs per build (one build at a time)')
     parser.add_argument('--wsl-distro', default='EmissaryRecomp-Build', help='the WSL distro of the Linux build')
     parser.add_argument('--skip-build', action='store_true', help='package the builds already there')
@@ -323,8 +330,10 @@ def main():
         parser.error(f'--platforms: {", ".join(PLATFORMS)}')
     if 'windows' in platforms and os.name != 'nt' and not args.skip_build:
         parser.error('the Windows engines build on Windows (--skip-build packages builds made there)')
-    if 'macos' in platforms and sys.platform != 'darwin' and not args.skip_build:
-        parser.error('the macOS program builds on a Mac (--skip-build packages its macos-native folder)')
+    for name, cpu in MAC_CPUS.items():
+        if name in platforms and not args.skip_build and (sys.platform, machine()) != ('darwin', cpu):
+            parser.error(f'the {name} program builds on a Mac with an {cpu} processor (--skip-build packages its '
+                         f'{name}-native folder)')
     tag, prerelease = release_tag(args)
     dirty = git_out('status', '--porcelain', '--untracked-files=no')
     if dirty and not args.allow_dirty:
@@ -352,8 +361,9 @@ def main():
     if not args.skip_build:
         if 'linux' in platforms:  # first: it checks out the commit itself, so it fails early on an unpushed tree
             build_linux(args, tag, commit, out / 'linux-native')
-        if 'macos' in platforms:
-            build_macos(args, tag, commit, out / 'macos-native')
+        for name in MAC_CPUS:
+            if name in platforms:
+                build_macos(args, tag, commit, out / f'{name}-native')
         if 'windows' in platforms:
             build_windows(args, tag)
 
@@ -374,8 +384,8 @@ def main():
         if platform == 'windows':
             top = stage_windows(out / 'stage-windows', info)
             write_zip(top, archive)
-        elif platform == 'macos':
-            top = stage_linux(out / 'stage-macos', out / 'macos-native', info, 'macOS')
+        elif platform in MAC_CPUS:
+            top = stage_linux(out / f'stage-{platform}', out / f'{platform}-native', info, 'macOS')
             write_tar(top, archive)
         else:
             top = stage_linux(out / 'stage-linux', out / 'linux-native', info)

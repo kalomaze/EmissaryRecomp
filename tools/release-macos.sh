@@ -6,14 +6,14 @@
 #   tools/release-macos.sh <repo> <extracted disc DATA> <out> <jobs> <tag> <commit>
 # EMISSARY_RELEASE_IN_PLACE=1 builds <repo> itself, a checkout of <commit> (CI), in $EMISSARY_RELEASE_WORK/build.
 # EMISSARY_RELEASE_CORE=<brawlonline.net checkout> links that core instead of the lock's (Brawl Online's staging).
-# Apple silicon only (arm64). Needs Xcode's command line tools, CMake 3.25+, Ninja, Python 3.12+ and Git. Every
+# Builds for this Mac's processor: arm64 on Apple silicon, x86_64 (AVX2) on an Intel Mac. Needs Xcode's command line tools, CMake 3.25+, Ninja, Python 3.12+ and Git. Every
 # library is built in (tools/build.py keeps Homebrew's and XQuartz's out), so the program needs only macOS's own.
 set -euo pipefail
 repo=$1 game=$2 out=$3 jobs=$4 tag=$5 commit=$6
 work=${EMISSARY_RELEASE_WORK:-$HOME/emissary-release-macos}
 src=$work/src build=$work/build
 
-[[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || { echo "the macOS program builds on an Apple silicon Mac" >&2; exit 1; }
+[[ $(uname -s) == Darwin ]] || { echo "the macOS program builds on a Mac" >&2; exit 1; }
 mkdir -p "$work"
 if [[ ${EMISSARY_RELEASE_IN_PLACE:-} == 1 ]]; then
     src=$(cd "$repo" && pwd)

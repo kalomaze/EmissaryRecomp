@@ -2,7 +2,7 @@
 
 A native PC port of **Super Smash Bros. Brawl** (Wii, 2008), made by statically recompiling the game's PowerPC code
 (main.dol and all 126 `.rel` modules) to C++ with [WiiCompiled](https://github.com/patchzyy/Wiicompiled). No
-emulator: the game runs as a native Windows, Linux or macOS (Apple silicon) program.
+emulator: the game runs as a native Windows, Linux or macOS program.
 
 ![Donkey Kong vs the Ice Climbers on Castle Siege, rendered at 4K](screenshots/05_castle_siege.jpg)
 
@@ -45,7 +45,7 @@ Rendered at 4K (shown here at 1080p).
 - A virtual SD card (`UserData\SD`), so the game's own SD features and SD-based mods work
 - Gecko codes and Project+-style mods (see below)
 - Online play between Brawl Recompiled players (see below)
-- Windows (with a build for processors without AVX2), Linux / Steam Deck, and macOS 12+ on Apple silicon
+- Windows (with a build for processors without AVX2), Linux / Steam Deck, and macOS 12+ on Apple silicon or an Intel Mac with AVX2
 
 **No game data is included**: the game's files are read from your own copy of the game.
 
@@ -126,7 +126,7 @@ sudo apt install cmake python3 git clang lld ninja-build build-essential pkg-con
   libdrm-dev libasound2-dev libpulse-dev libpipewire-0.3-dev libdbus-1-dev libudev-dev libusb-1.0-0-dev libibus-1.0-dev
 ```
 
-On macOS (Apple silicon), install Xcode's command line tools and, with [Homebrew](https://brew.sh), the build tools:
+On macOS, install Xcode's command line tools and, with [Homebrew](https://brew.sh), the build tools:
 
 ```sh
 xcode-select --install
@@ -225,9 +225,9 @@ hidden `engine\` folder) is made by `tools\build-launcher.ps1` (the launcher, Wi
 With `-DBRAWL_ONLINE=lock`, `build.cmake` links Brawl Online's online core at the commit `brawl_online.lock` pins
 (`off`, the default, builds the game on its own; a path uses a brawlonline.net checkout), and `tools\build-brawl.ps1`
 builds that way by default (`-BrawlOnline off` for the standalone game). The releases Brawl Online's launcher installs
-(`EmissaryRecomp-<tag>-Windows.zip`, `EmissaryRecomp-<tag>-Linux.tar.gz`, `EmissaryRecomp-<tag>-macOS.tar.gz` and
-`manifest.json`, versioned by `VERSION`) are made by `tools/release.py`, locally or by the Release workflow on a
-maintainer's tag (the macOS program, `Emissary.app`, by `tools/release-macos.sh` on an Apple silicon Mac); their
+(`EmissaryRecomp-<tag>-Windows.zip`, `EmissaryRecomp-<tag>-Linux.tar.gz`, `EmissaryRecomp-<tag>-macOS.tar.gz`,
+`EmissaryRecomp-<tag>-macOS-x64.tar.gz` for Intel Macs, and `manifest.json`, versioned by `VERSION`) are made by `tools/release.py`, locally or by the Release workflow on a
+maintainer's tag (the macOS programs, `Emissary.app`, by `tools/release-macos.sh` on a Mac of each kind); their
 layout, the manifest, the build machines and the CI runner are in [`docs/releases.md`](docs/releases.md).
 
 | Folder | What it is |

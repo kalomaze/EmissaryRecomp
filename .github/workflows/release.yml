@@ -1,6 +1,6 @@
 # EmissaryRecomp releases with Brawl Online's online core (docs/releases.md): both Windows engines, the Linux program
-# and the macOS one (Apple silicon), built on GitHub's own runners (macOS: Sarah's Mac when it is there, see mac-runner); the downloads EmissaryRecomp-<tag>-Windows.zip /
-# -Windows-OldCPU.zip (engine_usa_v2.dll alone) / -Linux.tar.gz / -macOS.tar.gz,
+# and the macOS ones (Apple silicon, Intel), built on GitHub's own runners (macOS: Sarah's Mac when it is there, see mac-runner); the downloads EmissaryRecomp-<tag>-Windows.zip /
+# -Windows-OldCPU.zip (engine_usa_v2.dll alone) / -Linux.tar.gz / -macOS.tar.gz / -macOS-x64.tar.gz (Intel),
 # manifest.json and SHA256SUMS, published as the GitHub release <tag>. A tag with a suffix (v0.7.0-rc.1) is a
 # prerelease; a release is published without becoming /releases/latest (what launchers install) until a maintainer
 # makes it so (gh release edit <tag> --latest).
@@ -13,6 +13,8 @@
 #                                 (tools/ci/game_code.py pack)
 #   secret EMISSARY_GAME_KEY      the key game-code.tar.gz.gpg (and the build caches) are encrypted with
 #   secret EMISSARY_GAME_DEPLOY_KEY  the private half of a read-only deploy key of EMISSARY_GAME_REPO (SSH)
+#   variable MAC_X64_RUNNER       optional: the Intel Mac build's runner (JSON labels; default ["macos-26-intel"])
+#   variable DISABLE_MACOS_X64    true: no Intel Mac build
 #   variable EMISSARY_BUILD_CACHE off: build from scratch every time (no cache kept)
 # (Settings > Secrets and variables > Actions. Everyone with write access can start a release, and so read the game's
 # code; to limit that, move the secrets into an environment with deployment rules and add `environment:` below.)
@@ -119,9 +121,14 @@ jobs:
     needs: [check, mac-runner]
     if: needs.check.outputs.published != 'true'
     name: build (${{ matrix.name }})
+    # A failed Intel Mac build never holds back a release: it goes out without that download.
+    continue-on-error: ${{ matrix.name == 'macos-x64' }}
     strategy:
       fail-fast: false
       matrix:
+        # macos-x64 (Intel Macs) has no entry below: one would bring it back when it is left out here. Its runner is in
+        # runs-on.
+        name: ${{ fromJSON(vars.DISABLE_MACOS_X64 == 'true' && '["linux","windows","windows-v2","macos"]' || '["linux","windows","windows-v2","macos","macos-x64"]') }}
         include:
           - name: linux
             os: ubuntu-24.04
@@ -132,7 +139,7 @@ jobs:
             old-cpu: true
           - name: macos
             os: macos-15  # Apple silicon (arm64), what the macOS build is for; mac-runner picks the runner
-    runs-on: ${{ matrix.name == 'macos' && fromJSON(needs.mac-runner.outputs.runs_on) || matrix.os }}
+    runs-on: ${{ matrix.name == 'macos' && fromJSON(needs.mac-runner.outputs.runs_on) || matrix.name == 'macos-x64' && fromJSON(vars.MAC_X64_RUNNER || '["macos-26-intel"]') || matrix.os }}
     timeout-minutes: 355
     defaults:
       run:
@@ -341,7 +348,7 @@ jobs:
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
         with:
-          name: macos
+          name: ${{ matrix.name }}
           path: out/macos-native/
           retention-days: 3
       - name: Keep the program (Windows)
@@ -397,13 +404,22 @@ jobs:
         with:
           name: macos
           path: dist/release/macos-native
+      # Not there when its build failed or was turned off.
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: macos-x64
+          path: dist/release/macos-x64-native
       - name: Package (and publish)
         env:
           GH_TOKEN: ${{ github.token }}
           PRERELEASE: ${{ inputs.prerelease }}
           PUBLISH: ${{ github.ref_type == 'tag' || inputs.publish }}
         run: |
-          release=(tools/release.py --skip-build --platforms windows,linux,macos --out dist/release)
+          platforms=windows,linux,macos
+          if [[ -d dist/release/macos-x64-native/Emissary.app ]]; then platforms+=,macos-x64
+          else echo "::warning::no Intel Mac program: the release has no macOS-x64 download"; fi
+          release=(tools/release.py --skip-build --platforms "$platforms" --out dist/release)
           if [[ $GITHUB_REF_TYPE == tag ]]; then release+=(--tag "$GITHUB_REF_NAME")
           elif [[ -n $PRERELEASE ]]; then release+=(--prerelease "$PRERELEASE"); fi
           [[ $PUBLISH != true ]] || release+=(--publish)

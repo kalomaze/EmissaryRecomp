@@ -19,8 +19,12 @@ from concurrent.futures import ProcessPoolExecutor
 
 # A state-free clone (func_X_statefree) and the body behind a guard wrapper (func_X_body) are host code for the same
 # guest instructions: they count toward func_X.
-SYMBOL = re.compile(r"^[0-9a-f]+ <(func_[0-9A-Fa-f]{8})(?:_statefree|_body)?(?:\.cold[^>]*)?>:$")
+# Mach-O (macOS) puts an underscore before every C symbol.
+SYMBOL = re.compile(r"^[0-9a-f]+ <_?(func_[0-9A-Fa-f]{8})(?:_statefree|_body)?(?:\.cold[^>]*)?>:$")
 OTHER = re.compile(r"^[0-9a-f]+ <")
+# An address wider than objdump's column (a macOS program starts at 0x100000000) has no space before it, and Apple's
+# objdump pads between the colon and the tab.
+INSTRUCTION = re.compile(r"^\s*[0-9a-f]+: *\t")
 
 
 def count_chunk(args):
@@ -32,8 +36,8 @@ def count_chunk(args):
                                 f"--stop-address={stop:#x}", binary], stdout=subprocess.PIPE, text=True,
                                bufsize=1 << 20)
     for line in process.stdout:
-        if line.startswith(" ") or line.startswith("\t"):
-            if current is not None and ":\t" in line:
+        if INSTRUCTION.match(line):
+            if current is not None:
                 counts[current] = counts.get(current, 0) + 1
             continue
         match = SYMBOL.match(line.rstrip("\n"))

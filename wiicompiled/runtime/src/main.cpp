@@ -1874,7 +1874,7 @@ int RuntimeMain(int argc, char** argv) {
         }
         GraphicsInfo::Set(auroraInfo.gpuName != nullptr ? auroraInfo.gpuName : "", auroraInfo.gpuCompatActive);
         // BRAWL_ASSUME_INTEGRATED_GPU=1 tests the integrated-GPU limits on a PC with a graphics card.
-#if defined(__APPLE__)
+#if defined(__APPLE__) && defined(__aarch64__)
         // Apple silicon's GPU shares the CPU's memory (aurora calls it integrated), but the integrated-GPU limits are for
         // a PC's (a first start on Low, which allows no frame rate above 60, and 1080p at most): an M-series GPU plays
         // High, and 120 to 240 fps, like a graphics card.

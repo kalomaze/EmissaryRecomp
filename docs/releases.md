@@ -51,6 +51,7 @@ Each release has these assets:
 | `EmissaryRecomp-<tag>-Windows-OldCPU.zip` | only `EmissaryRecomp/engine_usa_v2.dll`, the engine for processors without AVX2/FMA, unzipped over the Windows download (below) |
 | `EmissaryRecomp-<tag>-Linux.tar.gz` | Linux x86-64, glibc 2.38+ (Ubuntu 24.04, Debian 13, SteamOS 3.6, Fedora 39, Arch...) |
 | `EmissaryRecomp-<tag>-macOS.tar.gz` | macOS 12+ on Apple silicon (arm64); built on a Mac (`--platforms macos`; CI's `macos-15` job) |
+| `EmissaryRecomp-<tag>-macOS-x64.tar.gz` | macOS 12+ on an Intel Mac with AVX2 (x86-64-v3); built on one (`--platforms macos-x64`; CI's `macos-26-intel` job). Not in a release whose Intel build failed |
 | `manifest.json` | what the release is, and the archives' sizes and sha256 |
 | `SHA256SUMS` | the sha256 of the other assets, for `sha256sum -c` |
 
@@ -145,7 +146,8 @@ python tools\release.py --game D:\path\to\extracted\DATA --prerelease rc.1 --pub
    builds its own checkout in place: `EMISSARY_RELEASE_IN_PLACE=1`.)
 2. Both Windows engines: `tools/build-brawl.ps1 -NoPlay -BrawlOnline lock -ReleaseVersion <tag>` (`build/release`,
    engine_usa.dll and the loader), then with `-OldCpu` (`build/release-v2`, engine_usa_v2.dll).
-3. The macOS program (`--platforms ...,macos`, on an Apple silicon Mac only): `tools/release-macos.sh` builds the
+3. The macOS program (`--platforms ...,macos` on an Apple silicon Mac, `macos-x64` and `macos-x64-native/` on an
+   Intel one): `tools/release-macos.sh` builds the
    commit the same way in `~/emissary-release-macos` and puts it in `dist/<tag>/macos-native/` as `Emissary.app`
    (Info.plist, the icon from `tools/make_emissary_icon.py`, the libraries the build made itself in its Frameworks),
    refusing any library outside `/usr/lib` and `/System` (Homebrew's and XQuartz's, which `tools/build.py` keeps out of
@@ -209,7 +211,8 @@ owner, set up and switched on and off with brawlonline.net's `tools/ci/mac-runne
 GitHub's macOS runners often queue for a long time; hers is an M4 Max. The `mac-runner` job asks it: it starts
 `mac-ping.yml` (one job on those labels) and waits up to 90 s for that job to start, else cancels it and the build goes
 to `macos-15` (GITHUB_TOKEN can't read runner status). The variable `MAC_RUNNER` (JSON labels, e.g. `["macos-15"]`)
-skips the question. On the Mac the job takes Python from the Mac (not setup-python), builds with all its cores, and
+skips the question. The Intel program builds on GitHub's `macos-26-intel` (`MAC_X64_RUNNER` overrides it,
+`DISABLE_MACOS_X64` = `true` leaves it out). The package job waits for it, but releases without it when it fails. On the Mac the job takes Python from the Mac (not setup-python), builds with all its cores, and
 keeps its build folder in the runner's own `ci-cache` (one per SDK and compiler) instead of the encrypted Actions
 cache; the game's code is still deleted from the runner's temporary folder at the end. A self-hosted runner runs any
 workflow that asks for its labels, so no workflow here may ever run on pull requests (a fork's pull request can bring
