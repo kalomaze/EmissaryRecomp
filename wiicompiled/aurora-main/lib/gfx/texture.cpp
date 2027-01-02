@@ -13,6 +13,7 @@
 #include <memory>
 #include <utility>
 
+#include <SDL3/SDL_timer.h>
 #include <fmt/format.h>
 #include <aurora/profiling.hpp>
 
@@ -102,7 +103,9 @@ TextureHandle new_static_texture_2d(uint32_t width, uint32_t height, uint32_t mi
     }
   }
 
+  ref.uploadedTicks = SDL_GetTicks();
   if (!ref.texture) {
+    gpu::note_failed_upload();
     return handle;
   }
   uint32_t offset = 0;
@@ -201,6 +204,7 @@ void write_texture(TextureRef& ref, ArrayRef<uint8_t> data) noexcept {
     }
   }
 
+  ref.uploadedTicks = SDL_GetTicks();
   if (!ref.texture) {
     return;
   }

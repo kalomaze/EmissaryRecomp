@@ -59,6 +59,12 @@ GXState g_gxState = make_default_gx_state();
 static gpu::Sampler sEmptySampler;
 static gpu::Texture sEmptyTexture;
 static gfx::TextureBindings sEmptyTextureBindings;
+static void write_empty_texture() noexcept {
+  constexpr std::array<u8, 4> zero{};
+  if (sEmptyTexture) {
+    gpu::write_texture(*sEmptyTexture, 0, 0, 1, 1, 0, 0, zero.data(), 4, 1);
+  }
+}
 const gfx::TextureBindings* g_emptyTextureBindings = &sEmptyTextureBindings;
 static u64 s_copyTextureStateRevision = 1;
 static u64 s_staticTextureCacheValidationRevision = 1;
@@ -1200,6 +1206,25 @@ static void clear_static_texture_cache_entries() noexcept {
   }
 }
 
+// Forgets the textures uploaded since then (SDL_GetTicks()); they are made again from the game's memory as they are
+// drawn. The older ones stay: the caches keyed by what a texture was made from keep them, and the rest, which only
+// point at textures, are filled again from those.
+static void drop_static_textures_uploaded_since(u64 sinceTicks) noexcept {
+  const auto suspect = [sinceTicks](const auto& item) {
+    return !item.second.handle || item.second.handle->uploadedTicks >= sinceTicks;
+  };
+  const size_t before = s_staticTextureSourceCache.size() + s_staticPaletteTextureSourceCache.size();
+  auto textures = std::move(s_staticTextureSourceCache);
+  auto paletteTextures = std::move(s_staticPaletteTextureSourceCache);
+  absl::erase_if(textures, suspect);
+  absl::erase_if(paletteTextures, suspect);
+  clear_static_texture_cache_entries();
+  s_staticTextureSourceCache = std::move(textures);
+  s_staticPaletteTextureSourceCache = std::move(paletteTextures);
+  const size_t kept = s_staticTextureSourceCache.size() + s_staticPaletteTextureSourceCache.size();
+  Log.warn("{} of the game's textures made again, {} kept", before - kept, kept);
+}
+
 void invalidate_static_texture_cache() noexcept {
   // Nothing has been marked reusable since the last bump, so every entry in every tier is already stale at the current revision.
   if (s_textureCacheStamps == 0) {
@@ -1422,6 +1447,19 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
     // Another game's textures: a picture whose bytes stayed the same would keep the one it was given.
     clear_static_texture_cache_entries();
     invalidate_static_texture_cache();
+  }
+  static gpu::FailedUploadWatch failedUploads;
+  static u32 failedUploadsFrame = UINT32_MAX;  // looked at once a frame: this runs for every draw
+  if (const u32 frame = gfx::current_frame(); failedUploadsFrame != frame) {
+    failedUploadsFrame = frame;
+    if (const auto since = failedUploads.take("the game's textures")) {
+      // Each is kept until the game changes it, so one whose upload was lost stays wrong. On a 3 GB iPad 9 they showed
+      // ImGui's font atlas in matches.
+      gfx::texture_replacement::drop_uploaded(*since);
+      drop_static_textures_uploaded_since(*since);
+      invalidate_static_texture_cache();
+      write_empty_texture();
+    }
   }
   struct MarkerCheck {
     const ShaderInfo& info;
@@ -2255,8 +2293,7 @@ void initialize() noexcept {
   });
   sEmptyTexture =
       gpu::create_texture_2d(1, 1, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, "Empty texture");
-  constexpr std::array<u8, 4> zero{};
-  gpu::write_texture(*sEmptyTexture, 0, 0, 1, 1, 0, 0, zero.data(), 4, 1);
+  write_empty_texture();
   for (u32 i = 0; i < MaxTextures; ++i) {
     sEmptyTextureBindings.textures[i] = sEmptyTexture;
     sEmptyTextureBindings.samplers[i] = sEmptySampler;

@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -160,6 +161,26 @@ void download_from_buffer(Encoder& enc, const BufferObject& src, uint32_t srcOff
 void write_buffer(const BufferObject& dst, uint32_t offset, const void* data, uint32_t size);
 void write_texture(const TextureObject& dst, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t mip,
                    uint32_t layer, const void* data, uint32_t bytesPerRow, uint32_t rowsPerLayer);
+
+// Apple only (0 elsewhere): command buffers the GPU failed after they were submitted, and uploads that never got that
+// far, so far. iOS fails them when the device is out of memory; a texture whose upload was in one holds whatever its
+// memory held before.
+uint64_t failed_command_buffers() noexcept;
+// Counts a texture or upload that could not be made, so that its user tries it again (FailedUploadWatch). False where
+// that isn't watched (not Apple).
+bool note_failed_upload() noexcept;
+// One per user of uploaded textures, asked each frame. Once something failed, take() gives the SDL_GetTicks() since
+// which uploads may be lost: that user makes the textures it uploaded from then on again, and keeps the older ones,
+// which are good (making them again would need more of the memory that is short). At once the first time; while it
+// keeps failing, the next waits 1 s and then twice as long each time, up to 8 s: longer than a replaced texture is
+// kept by the bind group cache, so they don't pile up.
+struct FailedUploadWatch {
+  uint64_t seen = 0;
+  uint64_t cleanTicks = 0;  // nothing had failed since the last look
+  uint64_t lastTicks = 0;
+  uint64_t waitMs = 0;
+  std::optional<uint64_t> take(const char* who) noexcept;
+};
 
 struct GraphicsConfig {
   SDL_GPUTextureFormat surfaceFormat = SDL_GPU_TEXTUREFORMAT_INVALID;

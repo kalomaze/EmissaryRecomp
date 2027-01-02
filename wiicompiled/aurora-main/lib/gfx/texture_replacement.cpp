@@ -774,7 +774,10 @@ gfx::TextureHandle load_replacement_texture(const RuntimeTextureKey& key, const 
   auto texture = gpu::create_texture_2d(size.width, size.height, replacement->format, SDL_GPU_TEXTUREUSAGE_SAMPLER,
                                         label.c_str(), replacement->mips);
   if (!texture) {
-    s_failedKeys.insert(key);
+    // Out of memory passes: the game's own texture stands in until the next try, where there is one.
+    if (!gpu::note_failed_upload()) {
+      s_failedKeys.insert(key);
+    }
     return {};
   }
   auto handle = std::make_shared<gfx::TextureRef>(std::move(texture), size, replacement->format, replacement->mips,
@@ -835,6 +838,18 @@ bool report_missing_key(const RuntimeTextureKey& key, const GXTexObj_& obj, cons
 }
 
 void initialize() noexcept { build_index(); }
+
+void drop_uploaded(uint64_t sinceTicks) noexcept {
+  for (auto it = s_replacementCache.begin(); it != s_replacementCache.end();) {
+    if (it->second.handle->uploadedTicks < sinceTicks) {
+      ++it;
+      continue;
+    }
+    s_replacementCacheBytes -= it->second.bytes;
+    s_replacementLru.erase(it->second.lruIt);
+    s_replacementCache.erase(it++);
+  }
+}
 
 void shutdown() noexcept {
   s_replacementIndex.clear();

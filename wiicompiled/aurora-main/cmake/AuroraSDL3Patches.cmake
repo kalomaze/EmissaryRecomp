@@ -3005,6 +3005,28 @@ static void HIDAPI_SetupDeviceDriver(SDL_HIDAPI_Device *device, bool *removed) S
     renderer->vkDestroyDevice(renderer->logicalDevice, NULL);
     renderer->vkDestroyInstance(renderer->instance, NULL);
 ]==])
+
+  # Metal: a command buffer can fail after it was submitted (iOS out of GPU memory, or the app in the background).
+  # SDL took it as done: an upload in it never happened and nothing said so. Counted in a global property, which
+  # gpu.cpp's failed_command_buffers reads, and logged (the first 32 and then every 256th).
+  set(_metal "${sdl_source_dir}/src/gpu/metal/SDL_gpu_metal.m")
+  _aurora_sdl3_replace("${_metal}" "Metal failed command buffers are reported"
+[==[        [metalCommandBuffer->handle addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+          SDL_AtomicIncRef(&metalCommandBuffer->fence->complete);
+]==]
+[==[        [metalCommandBuffer->handle addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+          if (buffer.status == MTLCommandBufferStatusError) { /* WiiCompiled: AuroraSDL3Patches.cmake */
+              static SDL_AtomicInt wiiFailed;
+              const int failed = SDL_AddAtomicInt(&wiiFailed, 1) + 1;
+              SDL_SetNumberProperty(SDL_GetGlobalProperties(), "WiiCompiled.metal.failed_command_buffers", failed);
+              if (failed <= 32 || failed % 256 == 0) {
+                  const char *wiiWhy = buffer.error.localizedDescription.UTF8String;
+                  SDL_LogError(SDL_LOG_CATEGORY_GPU, "Metal command buffer failed (%d so far, code %ld): %s", failed,
+                               (long)buffer.error.code, wiiWhy ? wiiWhy : "no reason given");
+              }
+          }
+          SDL_AtomicIncRef(&metalCommandBuffer->fence->complete);
+]==])
 endfunction()
 
 # Script mode (FetchContent PATCH_COMMAND).

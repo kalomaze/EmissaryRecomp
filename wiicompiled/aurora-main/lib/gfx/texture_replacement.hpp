@@ -6,6 +6,9 @@
 namespace aurora::gfx::texture_replacement {
 void initialize() noexcept;
 void shutdown() noexcept;
+// The replacements uploaded since then (SDL_GetTicks()) are loaded again as they are drawn: their uploads may have
+// failed.
+void drop_uploaded(uint64_t sinceTicks) noexcept;
 void register_tlut(const GXTlutObj* obj, const void* data, GXTlutFmt format, uint16_t entries) noexcept;
 void load_tlut(const GXTlutObj* obj, uint32_t idx) noexcept;
 // load_tlut does work (producer state of its own, keyed by object address): a TLUT load must stay on the producer

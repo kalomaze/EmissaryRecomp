@@ -78,6 +78,13 @@ if (AURORA_ENABLE_GX)
       dawn::dawncpp_headers absl::flat_hash_map absl::btree $<$<BOOL:${TRACY_ENABLE}>:TracyClient>)
     add_test(NAME gx_readback_tests COMMAND gx_readback_tests "${CMAKE_CURRENT_BINARY_DIR}/readback-cache")
     set_tests_properties(gx_readback_tests PROPERTIES TIMEOUT 90)
+    if (APPLE)
+      add_executable(lost_upload_test lost_upload_test.cpp)
+      target_link_libraries(lost_upload_test PRIVATE aurora::core aurora::gx aurora::main aurora::vi)
+      add_test(NAME lost_upload_test COMMAND lost_upload_test "${CMAKE_CURRENT_BINARY_DIR}/lost-upload.bmp")
+      set_tests_properties(lost_upload_test PROPERTIES TIMEOUT 90
+        ENVIRONMENT "AURORA_TEST_LOSE_UPLOADS=1;AURORA_TEST_LOSE_UPLOADS_TIMES=4")
+    endif ()
   endif ()
 endif () # AURORA_ENABLE_GX
 

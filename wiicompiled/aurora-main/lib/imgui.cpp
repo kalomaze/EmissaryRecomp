@@ -91,8 +91,34 @@ static gpu::Texture make_gpu_texture(const GpuTexture& entry) noexcept {
   if (texture) {
     gpu::write_texture(*texture, 0, 0, entry.width, entry.height, 0, 0, entry.rgba.data(), 4 * entry.width,
                        entry.height);
+  } else {
+    gpu::note_failed_upload();
   }
   return texture;
+}
+
+// Uploads that may be lost, again, into the textures there are: none is let go, as a new one may not be had while
+// memory is short (and ImGui's backend goes on with a texture it could not make).
+static void upload_again() noexcept {
+  for (ImTextureData* texture : ImGui::GetPlatformIO().Textures) {  // the font atlas
+    if ((texture->Status == ImTextureStatus_OK || texture->Status == ImTextureStatus_WantUpdates) &&
+        texture->Pixels != nullptr) {
+      const ImTextureRect all{0, 0, static_cast<unsigned short>(texture->Width),
+                              static_cast<unsigned short>(texture->Height)};
+      texture->UpdateRect = all;
+      texture->Updates.resize(0);
+      texture->Updates.push_back(all);
+      texture->SetStatus(ImTextureStatus_WantUpdates);
+    }
+  }
+  for (auto& entry : g_gpuTextures) {
+    if (entry->texture) {
+      gpu::write_texture(*entry->texture, 0, 0, entry->width, entry->height, 0, 0, entry->rgba.data(),
+                         4 * entry->width, entry->height);
+    } else {
+      entry->texture = make_gpu_texture(*entry);
+    }
+  }
 }
 
 // Our IDs (1 + index) in this frame's draw lists, as the textures' handles; an image whose texture failed draws
@@ -306,6 +332,9 @@ void new_frame(const AuroraWindowSize& size) noexcept {
         recreate_device_objects();
       }
       g_scale = size.scale;
+    }
+    if (static gpu::FailedUploadWatch failedUploads; failedUploads.take("the menus' textures")) {
+      upload_again();
     }
     ImGui_ImplSDLGPU3_NewFrame();
   }

@@ -57,6 +57,7 @@ struct TextureRef {
   bool staticImage = false;  // a game image (new_static_texture_2d, not a TLUT): Shading > Minimal may simplify it
   uint64_t imageKey = 0;  // minimal_texture::image_key of the game's bytes it was made from (0: not known)
   uint8_t spmMarker = 0;  // New Super Paper Bros.: from button_icons/<style>/marker<N> (where it's drawn is reported)
+  uint64_t uploadedTicks = 0;  // SDL_GetTicks() of its last upload (gpu::FailedUploadWatch)
   uint64_t debugDigest = 0;  // AURORA_DRAW_DUMP: hash of the bytes a static texture was created from (0 otherwise)
 
   TextureRef(gpu::Texture texture, Extent3D size, SDL_GPUTextureFormat format, uint32_t mipCount, u32 gxFormat)
