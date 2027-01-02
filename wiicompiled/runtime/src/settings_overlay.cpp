@@ -1434,7 +1434,11 @@ void DrawFrameGraph() {
     }
 }
 
+// The FPS box's bottom edge in the window, 0 while it is not drawn: Brawl Online's cards in that corner go under it.
+float g_fpsBoxBottom = 0.0f;
+
 void DrawFpsOverlay() {
+    g_fpsBoxBottom = 0.0f;
     // Tests: BRAWL_LOG_PRESENT=1 logs the displayed and motion frame rates and the worst frame every 2 s.
     static const bool logPresent = std::getenv("BRAWL_LOG_PRESENT") != nullptr;
     // Taken only for a reader: it copies and sorts the last second's present intervals (~0.02 ms a presented frame
@@ -1497,6 +1501,7 @@ void DrawFpsOverlay() {
         if (g_frameGraph) {
             DrawFrameGraph();
         }
+        g_fpsBoxBottom = ImGui::GetWindowPos().y + ImGui::GetWindowHeight();
     }
     ImGui::End();
 }
@@ -2667,7 +2672,8 @@ void Draw() noexcept {
     DrawNotice();
 #if MKW_BRAWL_ONLINE_CORE
     // Brawl Online's on-screen messages, chat and replay overlay, under the F10 bar when it shows.
-    BrawlOnlineCore::DrawUi(g_topBarVisible ? ImGui::GetFrameHeight() : 0.0f);
+    const float barBottom = g_topBarVisible ? ImGui::GetFrameHeight() : 0.0f;
+    BrawlOnlineCore::DrawUi(barBottom, std::max(barBottom, g_fpsBoxBottom));
 #endif
     ApplyInputBlockState();
     DrawStartupScreen();

@@ -233,7 +233,7 @@ void CoreUiStart() {
     UI::SetHooks(std::move(hooks));
 }
 
-void CoreUiDraw(float top) {
+void CoreUiDraw(float top, float top_right_bottom) {
     if (!s_drawn) {
         s_drawn = true;
         Start();
@@ -284,6 +284,7 @@ void CoreUiDraw(float top) {
     ChatUI::SetTopLeftBoxRight(0.0f);
     UI::InputDisplay::Display(scale);  // under the windows (the background draw list)
     ChatUI::Display(scale);
+    VideoCommon::ReplayOverlayUI::SetTopRightBoxBottom(top_right_bottom);  // the clips' cards go under the FPS box
     VideoCommon::ReplayOverlayUI::Display(scale);  // while a replay or a spectated game plays
     // A graphics device the driver took away and aurora made again (aurora_get_device_recoveries): the pause, and the
     // models missing for a moment while their pipelines come back, have a reason on the screen.

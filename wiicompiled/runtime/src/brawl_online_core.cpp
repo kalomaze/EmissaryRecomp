@@ -932,8 +932,8 @@ bool SampleForSuggestions() {
 void NoteLocalPads(const void* frame) {
     if (Enabled()) B::NoteLeaveButtons(*static_cast<const FrameInput::Frame*>(frame));
 }
-void DrawUi(float top) {
-    if (Enabled()) B::CoreUiDraw(top);
+void DrawUi(float top, float topRightBottom) {
+    if (Enabled()) B::CoreUiDraw(top, topRightBottom);
 }
 bool UiBlocksInput() { return Enabled() && B::CoreUiBlocksInput(); }
 bool UiPlaybackKey(int scancode) { return Enabled() && B::CoreUiPlaybackKey(scancode); }

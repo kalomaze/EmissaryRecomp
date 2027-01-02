@@ -210,8 +210,9 @@ void CoreSoundAttached(uint32_t handle, uint32_t sound, uint32_t sound_id);
 bool CoreSoundStop(uint32_t sound);
 
 // Brawl Online's in-game UI (brawl_online_ui.cpp, core/ui), in the runtime's ImGui frame: each
-// presented frame, `top` the height the runtime's bar covers; whether the UI has the keyboard.
-void CoreUiDraw(float top);
+// presented frame, `top` the height the runtime's bar covers, `top_right_bottom` the bottom edge of
+// its FPS box (or of the bar); whether the UI has the keyboard.
+void CoreUiDraw(float top, float top_right_bottom);
 bool CoreUiBlocksInput();
 // A key pressed (an SDL_Scancode) while a replay or a watched game plays: Dolphin's replay hotkeys. True: it was one.
 bool CoreUiPlaybackKey(int scancode);

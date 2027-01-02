@@ -65,8 +65,9 @@ void NoteLocalPads(const void* frame);
 
 // Brawl Online's in-game UI (brawlonline.net core/ui: on-screen messages, chat, the replay overlay),
 // drawn in the runtime's ImGui frame (settings_overlay::Draw, once per presented frame, the frame
-// open). `top`: the height the runtime's own bar covers at the top of the window (0: none).
-void DrawUi(float top);
+// open). `top`: the height the runtime's own bar covers at the top of the window (0: none);
+// `topRightBottom`: the bottom edge of the FPS box in the top-right corner (the bar's without one).
+void DrawUi(float top, float topRightBottom);
 // The UI has the keyboard (the chat box): the game gets no keyboard or controller input meanwhile.
 bool UiBlocksInput();
 // A key pressed (an SDL_Scancode) while a replay or a watched game plays: Space pauses and plays, Left / Right jump
